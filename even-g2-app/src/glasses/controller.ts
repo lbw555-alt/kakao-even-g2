@@ -33,7 +33,15 @@ import {
   type Room,
   type Settings,
 } from '../lib/protocol'
-import { loadCursor, saveCursor, saveEpoch, type StorageBackend } from '../lib/storage'
+import {
+  loadClearedUpTo,
+  loadCursor,
+  saveClearedUpTo,
+  saveCursor,
+  saveEpoch,
+  type ClearedUpToMap,
+  type StorageBackend,
+} from '../lib/storage'
 
 type Screen =
   | 'loading'
@@ -131,6 +139,7 @@ export class GlassesController {
   private unsubscribeHub: (() => void) | null = null
   private pollAbort: AbortController | null = null
   private cursor = 0
+  private clearedUpTo: ClearedUpToMap = {}
   private stateVersion = 0
   private epoch: string | null = null
   private bridgeOnline = false
@@ -158,10 +167,14 @@ export class GlassesController {
     if (this.started) return
     this.started = true
     this.unsubscribeHub = this.bridge.onEvenHubEvent((event) => this.onEvenHubEvent(event))
-    const saved = await loadCursor(this.store).catch(() => ({ cursor: 0, stateVersion: 0, epoch: '' }))
+    const [saved, cleared] = await Promise.all([
+      loadCursor(this.store).catch(() => ({ cursor: 0, stateVersion: 0, epoch: '' })),
+      loadClearedUpTo(this.store).catch(() => ({})),
+    ])
     this.cursor = saved.cursor
     this.stateVersion = saved.stateVersion
     this.epoch = saved.epoch || null
+    this.clearedUpTo = cleared
 
     if (!isSettingsComplete(this.settings)) {
       this.screen = 'setup'
@@ -188,11 +201,15 @@ export class GlassesController {
     this.pageIndex = 0
     this.pending = null
     this.cursor = 0
+    this.clearedUpTo = {}
     this.stateVersion = 0
     this.epoch = null
     this.lastError = null
     this.bridgeOnline = false
-    await saveCursor(this.store, 0, 0, '').catch(() => undefined)
+    await Promise.all([
+      saveCursor(this.store, 0, 0, '').catch(() => undefined),
+      saveClearedUpTo(this.store, {}).catch(() => undefined),
+    ])
 
     if (!isSettingsComplete(next)) {
       this.screen = 'setup'
@@ -239,7 +256,7 @@ export class GlassesController {
     const room = this.getCurrentRoom()
     return {
       screen: this.screen,
-      roomsCount: this.rooms.length,
+      roomsCount: this.visibleRooms().length,
       currentRoomName: room ? room.name : null,
       bridgeOnline: this.bridgeOnline,
       lastPollAt: this.lastPollAt,
@@ -326,7 +343,7 @@ export class GlassesController {
         }
       }
       const room = this.getCurrentRoom()
-      if (room) this.pages = buildConversationPages(room)
+      if (room) this.pages = buildConversationPages(this.unreadRoom(room) ?? { ...room, messages: [] })
       if (this.pages.length > 0) this.pageIndex = Math.min(this.pageIndex, this.pages.length - 1)
       if (this.screen === 'list' || this.screen === 'room' || this.screen === 'menu' || this.screen === 'loading' || this.screen === 'error') {
         if (this.screen === 'loading' || this.screen === 'error') this.screen = 'list'
@@ -476,17 +493,24 @@ export class GlassesController {
         return
       case 'room':
         // Double tap in the conversation view goes back to the room list.
-        this.screen = 'list'
-        this.scheduleRender()
+        // Everything seen in the room is marked read on the way out.
+        this.returnToList()
         return
       case 'stt_confirm':
         this.screen = 'room'
         this.scheduleRender()
         return
       case 'menu':
-      case 'result':
-        this.screen = this.screen === 'result' ? (this.resultBackScreen === 'room' && this.getCurrentRoom() ? 'room' : 'list') : 'room'
+        this.screen = 'room'
         this.scheduleRender()
+        return
+      case 'result':
+        if (this.resultBackScreen === 'room' && this.getCurrentRoom()) {
+          this.screen = 'room'
+          this.scheduleRender()
+        } else {
+          this.returnToList()
+        }
         return
       case 'setup':
       case 'error':
@@ -522,8 +546,12 @@ export class GlassesController {
         await this.sendCurrentText()
         return
       case 'result':
-        this.screen = this.resultBackScreen === 'room' && this.getCurrentRoom() ? 'room' : 'list'
-        this.scheduleRender()
+        if (this.resultBackScreen === 'room' && this.getCurrentRoom()) {
+          this.screen = 'room'
+          this.scheduleRender()
+        } else {
+          this.returnToList()
+        }
         return
       default:
         return
@@ -532,8 +560,9 @@ export class GlassesController {
 
   private async handleListSelect(index: number, itemName?: string): Promise<void> {
     if (this.screen === 'list') {
-      let room: Room | undefined = this.rooms[index]
-      if (!room && itemName) room = this.rooms.find((r) => formatRoomItem(r) === itemName)
+      const visible = this.visibleRooms()
+      let room: Room | undefined = visible[index]
+      if (!room && itemName) room = visible.find((r) => formatRoomItem(r) === itemName)
       if (!room) return
       this.openRoom(room)
       return
@@ -541,8 +570,7 @@ export class GlassesController {
     if (this.screen === 'menu') {
       const room = this.getCurrentRoom()
       if (!room) {
-        this.screen = 'list'
-        this.scheduleRender()
+        this.returnToList()
         return
       }
       const selected = this.menuItems[index] ?? itemName ?? ''
@@ -571,7 +599,8 @@ export class GlassesController {
 
   private openRoom(room: Room): void {
     this.currentRoomId = room.id
-    this.pages = buildConversationPages(room)
+    const unread = this.unreadRoom(room)
+    this.pages = buildConversationPages(unread ?? { ...room, messages: [] })
     this.pageIndex = 0
     this.screen = 'room'
     this.scheduleRender()
@@ -719,6 +748,58 @@ export class GlassesController {
     return this.rooms.find((r) => r.id === this.currentRoomId) ?? null
   }
 
+  /** A room as the user still has to see it: messages at or before clearedUpTo[room.id] are dropped. */
+  private unreadRoom(room: Room): Room | null {
+    const cleared = this.clearedUpTo[room.id] ?? 0
+    const messages =
+      cleared > 0
+        ? room.messages.filter((m) => !(typeof m.time === 'number' && m.time <= cleared))
+        : room.messages
+    if (messages.length === 0) return null
+    return messages === room.messages ? room : { ...room, messages }
+  }
+
+  private visibleRooms(): Room[] {
+    const out: Room[] = []
+    for (const room of this.rooms) {
+      const unread = this.unreadRoom(room)
+      if (unread) out.push(unread)
+    }
+    return out
+  }
+
+  private latestRoomMessageTime(room: Room): number {
+    let latest = 0
+    for (const m of room.messages) {
+      if (typeof m.time === 'number' && Number.isFinite(m.time) && m.time > latest) latest = m.time
+    }
+    if (latest === 0 && typeof room.updatedAt === 'number' && Number.isFinite(room.updatedAt)) {
+      latest = room.updatedAt
+    }
+    return latest
+  }
+
+  /**
+   * Leaving the current room (or its reply menu / result screen) for the room
+   * list marks every message seen in that room as read. Recording or replying
+   * while inside the room never clears anything; only this trip back to the
+   * list updates clearedUpTo.
+   */
+  private returnToList(): void {
+    const room = this.getCurrentRoom()
+    if (room) {
+      const latest = this.latestRoomMessageTime(room)
+      const prev = this.clearedUpTo[room.id] ?? 0
+      if (latest > prev) {
+        this.clearedUpTo = { ...this.clearedUpTo, [room.id]: latest }
+        void saveClearedUpTo(this.store, this.clearedUpTo).catch(() => undefined)
+      }
+    }
+    this.screen = 'list'
+    this.scheduleRender()
+    this.emitStatus()
+  }
+
   // ------------------------------------------------------------------ rendering
 
   private computePageSpec(): PageSpec {
@@ -748,12 +829,13 @@ export class GlassesController {
           content: `${this.lastError ?? '오류가 발생했습니다.'}\n\n두 번 탭: 종료`,
         }
       case 'list': {
-        if (this.rooms.length === 0) {
+        const visible = this.visibleRooms()
+        if (visible.length === 0) {
           return {
             kind: 'text',
             layoutKey: 'text',
             content:
-              '새 카카오톡 알림이 없습니다.\n\n' +
+              '새 메시지가 없습니다.\n\n' +
               `태블릿 연결: ${this.bridgeOnline ? '켜짐' : '꺼져 있음'}\n\n` +
               '· 두 번 탭: 종료',
           }
@@ -761,14 +843,16 @@ export class GlassesController {
         return {
           kind: 'list',
           layoutKey: 'rooms',
-          items: this.rooms.slice(0, 20).map(formatRoomItem),
+          items: visible.slice(0, 20).map(formatRoomItem),
         }
       }
       case 'room': {
         if (!room) {
           return { kind: 'text', layoutKey: 'text', content: '대화방을 찾을 수 없습니다.\n두 번 탭: 목록' }
         }
-        if (this.pages.length === 0) this.pages = buildConversationPages(room)
+        if (this.pages.length === 0) {
+          this.pages = buildConversationPages(this.unreadRoom(room) ?? { ...room, messages: [] })
+        }
         const pageText = this.pages[this.pageIndex] ?? this.pages[0] ?? ''
         const header = formatRoomHeader(room, this.pageIndex, this.pages.length)
         const content = `${header}\n${ROOM_PAGE_SEPARATOR}\n${pageText}\n${ROOM_PAGE_SEPARATOR}\n${ROOM_PAGE_FOOTER}`

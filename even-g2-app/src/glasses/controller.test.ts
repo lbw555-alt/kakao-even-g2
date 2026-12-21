@@ -375,6 +375,107 @@ describe('GlassesController end-to-end with the real relay server', () => {
     expect(Array.from(bridge.content).length).toBeLessThanOrEqual(2000)
   })
 
+  it('hides a room after reading it and shows it again when a new message arrives', async () => {
+    const server = await startRelay()
+    cleanups.push(() => server.close())
+
+    const t0 = new Date(2026, 11, 20, 10, 0).getTime()
+    const roomA = {
+      id: '모임방',
+      name: '모임방',
+      memberCount: 15,
+      unread: 2,
+      updatedAt: t0 + 60_000,
+      canReply: true,
+      messages: [
+        { sender: '민수', text: '첫 메시지', time: t0 },
+        { sender: '지영', text: '읽을 메시지', time: t0 + 60_000 },
+      ],
+    }
+    const roomB = {
+      id: '가족방',
+      name: '가족방',
+      memberCount: 4,
+      unread: 1,
+      updatedAt: t0 + 30_000,
+      canReply: true,
+      messages: [{ sender: '송민경', text: '저녁 뭐 먹어?', time: t0 + 30_000 }],
+    }
+    const postState = async (rooms: unknown[]) => {
+      const blob = await encryptText(JSON.stringify({ v: 1, updatedAt: t0 + 200_000, rooms }), CONTENT_PASS)
+      const posted = await api(server.base, 'POST', '/kakao/state', { blob })
+      expect(posted.status).toBe(200)
+    }
+    await postState([roomA, roomB])
+
+    const bridge = new FakeBridge()
+    const store = makeMemoryStore()
+    const settings: Settings = { serverUrl: server.base, accessKey: ACCESS_KEY, contentPass: CONTENT_PASS }
+    const controller = new GlassesController({
+      bridge: bridge as unknown as EvenAppBridge,
+      store,
+      settings,
+    })
+    cleanups.push(() => controller.stop())
+    await controller.start()
+    await waitFor(() => bridge.listItems.length === 2, 4000, 'room list')
+    expect(bridge.listItems[0]).toContain('모임방')
+    expect(bridge.listItems[1]).toContain('가족방')
+
+    // Open 모임방 and read its messages.
+    bridge.emit({ listEvent: { containerID: 1, currentSelectItemIndex: 0 } })
+    await waitFor(() => controller.getStatus().screen === 'room', 2000, 'room view')
+    await waitFor(() => bridge.content.includes('읽을 메시지'), 2000, 'room message')
+
+    // Opening the reply menu and coming back inside the room must not clear it.
+    bridge.emit({ sysEvent: {} })
+    await waitFor(() => controller.getStatus().screen === 'menu', 2000, 'reply menu')
+    expect(store.data.kakaoClearedUpTo).toBeUndefined()
+    bridge.emit({ listEvent: { containerID: 2, currentSelectItemIndex: 6 } }) // 목록으로 (back to room)
+    await waitFor(() => controller.getStatus().screen === 'room', 2000, 'back to room')
+    expect(store.data.kakaoClearedUpTo).toBeUndefined()
+
+    // Double tap: room -> list marks the room read up to its newest message.
+    bridge.emit({ sysEvent: { eventType: 3 } })
+    await waitFor(() => controller.getStatus().screen === 'list', 2000, 'back to list')
+    await waitFor(() => bridge.listItems.length === 1, 2000, 'read room hidden')
+    expect(bridge.listItems[0]).toContain('가족방')
+    expect(JSON.parse(store.data.kakaoClearedUpTo)).toEqual({ 모임방: t0 + 60_000 })
+
+    // The cleared state is persisted: a fresh controller with the same store
+    // keeps 모임방 hidden when the same state is sent again.
+    controller.stop()
+    const bridge2 = new FakeBridge()
+    const controller2 = new GlassesController({
+      bridge: bridge2 as unknown as EvenAppBridge,
+      store,
+      settings,
+    })
+    cleanups.push(() => controller2.stop())
+    await controller2.start()
+    await postState([roomA, roomB])
+    await waitFor(() => bridge2.listItems.length === 1, 4000, 'persisted hidden room')
+    expect(bridge2.listItems[0]).toContain('가족방')
+
+    // A new message in 모임방 brings the room back with only that new message.
+    await postState([
+      {
+        ...roomA,
+        unread: 1,
+        updatedAt: t0 + 180_000,
+        messages: [...roomA.messages, { sender: '민수', text: '새 메시지', time: t0 + 180_000 }],
+      },
+      roomB,
+    ])
+    await waitFor(() => bridge2.listItems.length === 2, 4000, 'room back with new message')
+    expect(bridge2.listItems[0]).toContain('모임방')
+    bridge2.emit({ listEvent: { containerID: 1, currentSelectItemIndex: 0 } })
+    await waitFor(() => controller2.getStatus().screen === 'room', 2000, 'reopened room')
+    await waitFor(() => bridge2.content.includes('새 메시지'), 2000, 'new message visible')
+    expect(bridge2.content).not.toContain('읽을 메시지')
+    expect(bridge2.content).not.toContain('첫 메시지')
+  })
+
   it('shows the setup message when settings are incomplete', async () => {
     const bridge = new FakeBridge()
     const store = makeMemoryStore()

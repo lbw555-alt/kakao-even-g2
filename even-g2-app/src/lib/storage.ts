@@ -101,3 +101,26 @@ export async function saveCursor(
 export async function saveEpoch(store: StorageBackend, epoch: string): Promise<void> {
   await store.set(STORAGE_KEYS.epoch, epoch)
 }
+
+/** Per-room timestamp of the newest message already read on the glasses. */
+export type ClearedUpToMap = Record<string, number>
+
+export async function loadClearedUpTo(store: StorageBackend): Promise<ClearedUpToMap> {
+  const raw = await store.get(STORAGE_KEYS.clearedUpTo).catch(() => '')
+  if (!raw) return {}
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const map: ClearedUpToMap = {}
+    for (const [roomId, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === 'number' && Number.isFinite(value) && value > 0) map[roomId] = value
+    }
+    return map
+  } catch {
+    return {}
+  }
+}
+
+export async function saveClearedUpTo(store: StorageBackend, map: ClearedUpToMap): Promise<void> {
+  await store.set(STORAGE_KEYS.clearedUpTo, JSON.stringify(map))
+}
