@@ -211,11 +211,9 @@ object RoomStore {
                     room.unread = 0
                     changed = true
                 }
-                val handle = replies[id]
-                if (handle != null && (handle.notificationKey == sbn.key || roomId == id)) {
-                    replies.remove(id)
-                    changed = true
-                }
+                // Keep the last ReplyHandle even after the notification is removed so
+                // consecutive replies can still be attempted. A stale handle is evicted
+                // only when sending it raises PendingIntent.CanceledException (see sendReply).
             }
         }
         if (changed) notifyChanged()
@@ -251,6 +249,7 @@ object RoomStore {
             if (changed) notifyChanged()
             SendResult.Success
         } catch (e: PendingIntent.CanceledException) {
+            synchronized(lock) { replies.remove(roomId) }
             SendResult.Failure("send_failed")
         } catch (e: Exception) {
             SendResult.Failure("send_failed")
