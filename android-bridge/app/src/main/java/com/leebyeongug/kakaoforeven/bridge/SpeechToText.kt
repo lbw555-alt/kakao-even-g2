@@ -13,12 +13,12 @@ import androidx.annotation.RequiresApi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.File
 import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 class SpeechToTextException(val code: String) : Exception(code)
 
@@ -32,6 +32,12 @@ class SpeechToTextException(val code: String) : Exception(code)
  */
 object SpeechToText {
     private const val SAMPLE_RATE = 16_000
+    private const val PERMISSION_RETRY_DELAY_MS = 250L
+
+    private sealed class ListenOutcome {
+        data class Success(val text: String) : ListenOutcome()
+        data class Failure(val error: Int, val usedOnDevice: Boolean) : ListenOutcome()
+    }
 
     suspend fun recognizePcm(
         context: Context,
@@ -72,13 +78,63 @@ object SpeechToText {
         sampleRate: Int,
         language: String,
     ): String {
-        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+        val onDeviceAvailable = SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
+        if (!onDeviceAvailable && !SpeechRecognizer.isRecognitionAvailable(context)) {
             throw SpeechToTextException("stt_unavailable")
         }
+        var preferOnDevice = onDeviceAvailable
+        var permissionRetried = false
+        while (true) {
+            val outcome = listenOnce(context, pcm, sampleRate, language, preferOnDevice)
+            when (outcome) {
+                is ListenOutcome.Success -> return outcome.text
+                is ListenOutcome.Failure -> {
+                    val error = outcome.error
+                    if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS && !permissionRetried) {
+                        // The mic permission is already granted (checked in recognizePcm); background
+                        // recognition can report it spuriously, so retry briefly before failing.
+                        permissionRetried = true
+                        preferOnDevice = outcome.usedOnDevice
+                        delay(PERMISSION_RETRY_DELAY_MS)
+                        continue
+                    }
+                    if (outcome.usedOnDevice && shouldFallBackToDefault(error)) {
+                        // The on-device engine failed (language/service/audio): use the default recognizer.
+                        preferOnDevice = false
+                        continue
+                    }
+                    throw SpeechToTextException(mapError(error))
+                }
+            }
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private suspend fun listenOnce(
+        context: Context,
+        pcm: ByteArray,
+        sampleRate: Int,
+        language: String,
+        preferOnDevice: Boolean,
+    ): ListenOutcome {
         val tempFile = File(context.cacheDir, "stt_${System.currentTimeMillis()}.pcm")
         tempFile.writeBytes(pcm)
         val pfd = ParcelFileDescriptor.open(tempFile, ParcelFileDescriptor.MODE_READ_ONLY)
-        val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
+
+        // Android 13+: try the on-device recognizer first, and fall back to the default one if it cannot be created.
+        val onDeviceRecognizer = if (preferOnDevice) {
+            runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(context) }.getOrNull()
+        } else {
+            null
+        }
+        val recognizer = onDeviceRecognizer
+            ?: runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull()
+        if (recognizer == null) {
+            runCatching { pfd.close() }
+            runCatching { tempFile.delete() }
+            return ListenOutcome.Failure(SpeechRecognizer.ERROR_CLIENT, usedOnDevice = false)
+        }
+        val usedOnDevice = onDeviceRecognizer != null
 
         return suspendCancellableCoroutine { continuation ->
             var finished = false
@@ -90,19 +146,16 @@ object SpeechToText {
                 runCatching { tempFile.delete() }
             }
 
-            fun finishOk(text: String) {
+            fun finish(outcome: ListenOutcome) {
                 if (finished) return
                 finished = true
                 cleanup()
-                continuation.resume(text)
+                continuation.resume(outcome)
             }
 
-            fun finishError(code: String) {
-                if (finished) return
-                finished = true
-                cleanup()
-                continuation.resumeWithException(SpeechToTextException(code))
-            }
+            fun finishOk(text: String) = finish(ListenOutcome.Success(text))
+
+            fun finishError(error: Int) = finish(ListenOutcome.Failure(error, usedOnDevice))
 
             continuation.invokeOnCancellation {
                 if (!finished) {
@@ -123,7 +176,7 @@ object SpeechToText {
                     if (!partial.isNullOrBlank()) {
                         finishOk(partial)
                     } else {
-                        finishError(mapError(error))
+                        finishError(error)
                     }
                 }
 
@@ -134,7 +187,7 @@ object SpeechToText {
                         finishOk(text)
                     } else {
                         val partial = lastPartial
-                        if (!partial.isNullOrBlank()) finishOk(partial) else finishError("stt_no_result")
+                        if (!partial.isNullOrBlank()) finishOk(partial) else finishError(SpeechRecognizer.ERROR_NO_MATCH)
                     }
                 }
 
@@ -162,15 +215,22 @@ object SpeechToText {
             try {
                 recognizer.startListening(intent)
             } catch (e: Exception) {
-                finishError("stt_failed")
+                finishError(SpeechRecognizer.ERROR_CLIENT)
             }
         }
+    }
+
+    private fun shouldFallBackToDefault(error: Int): Boolean = when (error) {
+        SpeechRecognizer.ERROR_NO_MATCH,
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> false
+        else -> true
     }
 
     private fun mapError(error: Int): String = when (error) {
         SpeechRecognizer.ERROR_NO_MATCH,
         SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "stt_no_result"
-        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "stt_permission"
+        // Mic permission is verified before listening; never blame permission settings here.
         else -> "stt_failed"
     }
 }

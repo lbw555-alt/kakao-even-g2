@@ -25,6 +25,7 @@ import java.util.concurrent.CopyOnWriteArrayList
  */
 object RoomStore {
     const val KAKAO_PACKAGE = "com.kakao.talk"
+    private const val SELF_SENDER = "나"
     private const val MAX_MESSAGES_PER_ROOM = 20
     private const val MAX_ROOMS = 30
 
@@ -234,6 +235,20 @@ object RoomStore {
                 RemoteInput.setResultsSource(fillInIntent, RemoteInput.SOURCE_FREE_FORM_INPUT)
             }
             handle.actionIntent.send(context, 0, fillInIntent)
+            val now = System.currentTimeMillis()
+            val changed = synchronized(lock) {
+                val room = rooms[roomId]
+                if (room == null) {
+                    false
+                } else {
+                    room.messages.addLast(StoredMessage(sender = SELF_SENDER, text = text, time = now))
+                    while (room.messages.size > MAX_MESSAGES_PER_ROOM) room.messages.removeFirst()
+                    room.updatedAt = now
+                    room.unread = 0
+                    true
+                }
+            }
+            if (changed) notifyChanged()
             SendResult.Success
         } catch (e: PendingIntent.CanceledException) {
             SendResult.Failure("send_failed")
