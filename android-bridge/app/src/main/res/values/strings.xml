@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">G2 카카오 브리지</string>
+    <string name="listener_label">G2 카카오 알림 브리지</string>
+
+    <string name="title">G2 카카오톡 브리지</string>
+    <string name="subtitle">태블릿에서 카카오톡 알림을 읽어 안경으로 전달합니다. (1단계: 알림 보기 + 빠른/음성 답장)</string>
+
+    <string name="section_status">현재 상태</string>
+    <string name="section_permissions">권한 및 설정</string>
+    <string name="section_server">중계 서버 연결</string>
+
+    <string name="label_connection">연결 상태</string>
+    <string name="label_last_comm">마지막 통신</string>
+    <string name="label_last_error">최근 오류</string>
+
+    <string name="label_notification_access">알림 접근 허용</string>
+    <string name="label_mic_permission">마이크 권한</string>
+    <string name="label_battery">배터리 최적화 제외</string>
+
+    <string name="btn_open_settings">설정 열기</string>
+    <string name="btn_grant">권한 허용</string>
+    <string name="btn_request">요청</string>
+    <string name="btn_battery">제외하기</string>
+    <string name="btn_battery_done">제외됨</string>
+
+    <string name="hint_server_url">서버 주소 (예: https://kakao-even-g2-relay.onrender.com)</string>
+    <string name="hint_access_key">서버 비밀번호 (12자 이상, Render ACCESS_KEY)</string>
+    <string name="hint_content_pass">내용 암호 (8자 이상, 안경 앱과 동일)</string>
+
+    <string name="btn_save">저장</string>
+    <string name="btn_start">브리지 시작</string>
+    <string name="btn_stop">중지</string>
+
+    <string name="status_granted">허용됨</string>
+    <string name="status_denied">허용 안 됨</string>
+    <string name="status_service_running">연결됨 (중계 서버와 통신 중)</string>
+    <string name="status_service_starting">연결 중…</string>
+    <string name="status_service_stopped">브리지 서비스 꺼짐</string>
+    <string name="status_service_error">연결 안 됨</string>
+    <string name="status_never">아직 없음</string>
+
+    <string name="toast_saved">저장했습니다.</string>
+    <string name="toast_started">브리지 서비스를 시작했습니다.</string>
+    <string name="toast_stopped">브리지 서비스를 중지했습니다.</string>
+    <string name="toast_invalid_settings">서버 주소 · 서버 비밀번호(12자 이상) · 내용 암호(8자 이상)를 확인하세요.</string>
+    <string name="toast_need_notification_access">먼저 알림 접근을 허용해 주세요.</string>
+
+    <string name="note_footer">알림은 읽기만 하며 읽음 처리하지 않습니다. 대화 내용은 내용 암호로 암호화되어 중계 서버 메모리에서만 전달되고 디스크에 저장되지 않습니다.</string>
+
+    <string name="channel_name">G2 카카오 브리지 상태</string>
+    <string name="channel_desc">카카오톡 알림을 안경으로 전달하는 동안 표시되는 알림</string>
+    <string name="notification_title">G2 카카오톡 브리지 실행 중</string>
+    <string name="notification_text">카카오톡 알림을 안경으로 전달하고 있습니다.</string>
+</resources>

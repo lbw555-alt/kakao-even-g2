@@ -1,0 +1,24 @@
+{
+  "package_id": "com.leebyeongug.kakaoeveng2",
+  "edition": "202601",
+  "name": "G2 카카오톡 알림",
+  "version": "0.1.0",
+  "min_app_version": "2.5.0",
+  "min_sdk_version": "0.0.16",
+  "entrypoint": "index.html",
+  "permissions": [
+    {
+      "name": "network",
+      "desc": "중계 서버에서 암호화된 카카오톡 알림을 받고 답장 명령을 보냅니다.",
+      "whitelist": [
+        "https://kakao-even-g2-relay.onrender.com",
+        "https://*.onrender.com"
+      ]
+    },
+    {
+      "name": "g2-microphone",
+      "desc": "안경 마이크로 음성 답장을 녹음해 태블릿에서 한국어로 받아쓰기합니다."
+    }
+  ],
+  "supported_languages": ["ko"]
+}

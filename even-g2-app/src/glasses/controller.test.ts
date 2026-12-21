@@ -1,0 +1,339 @@
+import { afterEach, describe, expect, it } from 'vitest'
+import { createRequire } from 'node:module'
+import type { EvenAppBridge } from '@evenrealities/even_hub_sdk'
+import { GlassesController } from './controller'
+import { encryptText, decryptText } from '../lib/crypto'
+import type { Settings } from '../lib/protocol'
+import type { StorageBackend } from '../lib/storage'
+
+const require = createRequire(import.meta.url)
+const { createRelay } = require('../../../server/src/relay.js')
+
+const ACCESS_KEY = 'controller-test-key-1234'
+const CONTENT_PASS = 'content-pass-1234'
+
+class FakeBridge {
+  page: any = null
+  updates: any[] = []
+  shutdownCalls: number[] = []
+  audioControlCalls: Array<{ isOpen: boolean; source?: unknown }> = []
+  storage: Record<string, string> = {}
+  private listeners: Array<(event: any) => void> = []
+
+  async getLocalStorage(key: string): Promise<string> {
+    return this.storage[key] ?? ''
+  }
+
+  async setLocalStorage(key: string, value: string): Promise<boolean> {
+    this.storage[key] = value
+    return true
+  }
+
+  onEvenHubEvent(callback: (event: any) => void): () => void {
+    this.listeners.push(callback)
+    return () => {
+      this.listeners = this.listeners.filter((l) => l !== callback)
+    }
+  }
+
+  async createStartUpPageContainer(container: any): Promise<number> {
+    this.page = container
+    return 0
+  }
+
+  async rebuildPageContainer(container: any): Promise<boolean> {
+    this.page = container
+    return true
+  }
+
+  async textContainerUpgrade(container: any): Promise<boolean> {
+    this.updates.push(container)
+    if (this.page?.textObject?.[0]) {
+      this.page.textObject[0].content = container.content
+    }
+    return true
+  }
+
+  async audioControl(isOpen: boolean, source?: unknown): Promise<boolean> {
+    this.audioControlCalls.push({ isOpen, source })
+    return true
+  }
+
+  async shutDownPageContainer(exitMode?: number): Promise<boolean> {
+    this.shutdownCalls.push(exitMode ?? 0)
+    return true
+  }
+
+  emit(event: any): void {
+    for (const listener of [...this.listeners]) listener(event)
+  }
+
+  get content(): string {
+    return this.page?.textObject?.[0]?.content ?? ''
+  }
+
+  get listItems(): string[] {
+    return this.page?.listObject?.[0]?.itemContainer?.itemName ?? []
+  }
+}
+
+function makeMemoryStore(): StorageBackend & { data: Record<string, string> } {
+  const data: Record<string, string> = {}
+  return {
+    data,
+    get: async (key) => data[key] ?? '',
+    set: async (key, value) => {
+      data[key] = value
+    },
+  }
+}
+
+async function waitFor(check: () => boolean, timeoutMs = 4000, label = 'condition'): Promise<void> {
+  const start = Date.now()
+  while (Date.now() - start < timeoutMs) {
+    if (check()) return
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  throw new Error(`timed out waiting for ${label}`)
+}
+
+function startRelay() {
+  const relay = createRelay({ accessKey: ACCESS_KEY })
+  return new Promise<{ relay: any; base: string; close: () => Promise<void> }>((resolve) => {
+    relay.server.listen(0, '127.0.0.1', () => {
+      const { port } = relay.server.address()
+      resolve({
+        relay,
+        base: `http://127.0.0.1:${port}`,
+        close: () => new Promise<void>((r) => relay.server.close(() => r())),
+      })
+    })
+  })
+}
+
+async function api(base: string, method: string, path: string, body?: unknown) {
+  const res = await fetch(base + path, {
+    method,
+    headers: { 'content-type': 'application/json', 'x-access-key': ACCESS_KEY },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  return { status: res.status, json: (await res.json()) as any }
+}
+
+let cleanups: Array<() => Promise<void> | void> = []
+afterEach(async () => {
+  for (const fn of cleanups.reverse()) await fn()
+  cleanups = []
+})
+
+describe('GlassesController end-to-end with the real relay server', () => {
+  it('lists rooms, opens a room, sends a quick reply and shows the result', async () => {
+    const server = await startRelay()
+    cleanups.push(() => server.close())
+
+    const roomLabelTime = new Date(2026, 11, 20, 10, 31).getTime()
+    const statePayload = {
+      v: 1,
+      updatedAt: roomLabelTime,
+      rooms: [
+        {
+          id: '모임방',
+          name: '모임방',
+          memberCount: 15,
+          unread: 2,
+          updatedAt: roomLabelTime,
+          canReply: true,
+          messages: [
+            { sender: '민수', text: '밥 먹자 😂', time: roomLabelTime - 60_000 },
+            { sender: '지영', text: '좋아', time: roomLabelTime },
+          ],
+        },
+      ],
+    }
+    const stateBlob = await encryptText(JSON.stringify(statePayload), CONTENT_PASS)
+    const posted = await api(server.base, 'POST', '/kakao/state', { blob: stateBlob, updatedAt: roomLabelTime })
+    expect(posted.status).toBe(200)
+
+    const bridge = new FakeBridge()
+    const store = makeMemoryStore()
+    const settings: Settings = { serverUrl: server.base, accessKey: ACCESS_KEY, contentPass: CONTENT_PASS }
+    const events: string[] = []
+    const controller = new GlassesController({
+      bridge: bridge as unknown as EvenAppBridge,
+      store,
+      settings,
+      onStatus: (s) => events.push(s.screen),
+    })
+    cleanups.push(() => controller.stop())
+    await controller.start()
+
+    // The initial loading text page is created, then the decrypted room list is rebuilt.
+    await waitFor(() => bridge.listItems.length === 1, 4000, 'room list')
+    expect(bridge.listItems[0]).toBe('모임방 (15명) · 2 · 10:31')
+    // The state was posted by the "bridge" role, so the server reports it online.
+    expect(controller.getStatus().bridgeOnline).toBe(true)
+
+    // Tap first room -> room view with message text and emoji replacement.
+    bridge.emit({ listEvent: { containerID: 1, containerName: 'rooms', currentSelectItemIndex: 0 } })
+    await waitFor(() => bridge.content.includes('밥 먹자 (웃음)'), 2000, 'room view')
+    expect(controller.getStatus().screen).toBe('room')
+    expect(bridge.content).toContain('모임방 (15명)')
+    expect(bridge.content).toContain('[10:30] 민수')
+
+    // Tap on the text container opens the reply menu (quick replies + voice + back).
+    bridge.emit({ sysEvent: {} }) // protobuf omits CLICK_EVENT(0) -> undefined
+    await waitFor(() => bridge.listItems.includes('목록으로'), 2000, 'reply menu')
+    expect(controller.getStatus().screen).toBe('menu')
+    expect(bridge.listItems).toEqual(['네', '오케이', '지금 확인할게요', '나중에 연락할게요', '고마워요', '음성 답장', '목록으로'])
+
+    // Select quick reply "네" (index 0 is omitted on the wire, so rely on the name fallback).
+    bridge.emit({ listEvent: { containerID: 2, containerName: 'menu-list', currentSelectItemName: '네' } })
+
+    // The tablet side polls /kakao/poll?role=bridge and receives the encrypted send command.
+    await new Promise((r) => setTimeout(r, 120)) // let the event chain finish encrypting/posting
+    const pollBridge = await api(server.base, 'GET', '/kakao/poll?role=bridge&wait=2000&cursor=0')
+    const command = pollBridge.json.commands[0]
+    expect(command).toBeTruthy()
+    expect(command.type).toBe('send')
+    expect(JSON.parse(await decryptText(command.blob, CONTENT_PASS))).toMatchObject({
+      roomId: '모임방',
+      text: '네',
+    })
+
+    // Tablet sends the result back; the controller's long-poll wakes up and shows the result screen.
+    await api(server.base, 'POST', '/kakao/event', { type: 'send_result', cmdId: command.cmdId, ok: true })
+    await waitFor(() => bridge.content.includes('전송됨'), 3000, 'result screen')
+    expect(controller.getStatus().screen).toBe('result')
+
+    // Tap returns to the room, which now includes the optimistically appended reply.
+    bridge.emit({ sysEvent: {} })
+    await waitFor(() => controller.getStatus().screen === 'room', 2000, 'back to room')
+    expect(bridge.content).toContain('네')
+
+    // Double tap: room -> list, list -> system exit confirmation dialog.
+    bridge.emit({ sysEvent: { eventType: 3 } })
+    await waitFor(() => controller.getStatus().screen === 'list', 2000, 'back to list')
+    bridge.emit({ sysEvent: { eventType: 3 } })
+    await waitFor(() => bridge.shutdownCalls.length === 1, 2000, 'shutdown call')
+    expect(bridge.shutdownCalls[0]).toBe(1)
+  })
+
+  it('records glasses PCM, requests tablet STT, confirms the transcript and sends it', async () => {
+    const server = await startRelay()
+    cleanups.push(() => server.close())
+
+    const now = new Date(2026, 11, 20, 11, 0).getTime()
+    const stateBlob = await encryptText(
+      JSON.stringify({
+        v: 1,
+        updatedAt: now,
+        rooms: [
+          {
+            id: '모임방',
+            name: '모임방',
+            memberCount: 15,
+            unread: 1,
+            updatedAt: now,
+            canReply: true,
+            messages: [{ sender: '민수', text: '오늘 몇 시에 볼까?', time: now }],
+          },
+        ],
+      }),
+      CONTENT_PASS,
+    )
+    await api(server.base, 'POST', '/kakao/state', { blob: stateBlob })
+
+    const bridge = new FakeBridge()
+    const store = makeMemoryStore()
+    const controller = new GlassesController({
+      bridge: bridge as unknown as EvenAppBridge,
+      store,
+      settings: { serverUrl: server.base, accessKey: ACCESS_KEY, contentPass: CONTENT_PASS },
+    })
+    cleanups.push(() => controller.stop())
+    await controller.start()
+    await waitFor(() => bridge.listItems.length === 1, 4000, 'room list')
+
+    bridge.emit({ listEvent: { containerID: 1, currentSelectItemIndex: 0 } })
+    await waitFor(() => controller.getStatus().screen === 'room', 2000, 'room')
+    bridge.emit({ sysEvent: {} })
+    await waitFor(() => controller.getStatus().screen === 'menu', 2000, 'menu')
+    await waitFor(() => bridge.listItems.includes('음성 답장'), 2000, 'menu rendered')
+
+    // Choose the tap-triggered voice fallback (index 5) -> starts recording from glasses mic.
+    bridge.emit({ listEvent: { containerID: 2, currentSelectItemIndex: 5 } })
+    await waitFor(() => controller.getStatus().screen === 'recording', 2000, 'recording')
+    await waitFor(() => bridge.audioControlCalls.length === 1, 1000, 'audioControl(true)')
+    expect(bridge.audioControlCalls[0].isOpen).toBe(true)
+    await waitFor(() => bridge.content.includes('음성 답장 녹음 중'), 2000, 'recording page rendered')
+
+    // Audio frames arrive as audioEvent (0.5 s of 16 kHz mono s16le = 16000 bytes).
+    for (let i = 0; i < 2; i += 1) {
+      const pcm = new Uint8Array(8000).fill(0x11)
+      bridge.emit({ audioEvent: { audioPcm: pcm } })
+    }
+    // Tap stops recording and posts the encrypted stt command.
+    bridge.emit({ sysEvent: {} })
+    await waitFor(() => controller.getStatus().screen === 'stt_wait', 2000, 'stt_wait')
+    await waitFor(() => bridge.audioControlCalls.length === 2, 1000, 'audioControl(false)')
+    expect(bridge.audioControlCalls[1].isOpen).toBe(false)
+
+    await new Promise((r) => setTimeout(r, 120))
+    const pollBridge = await api(server.base, 'GET', '/kakao/poll?role=bridge&wait=2000&cursor=0')
+    const sttCmd = pollBridge.json.commands.find((c: any) => c.type === 'stt')
+    expect(sttCmd).toBeTruthy()
+    const sttPayload = JSON.parse(await decryptText(sttCmd.blob, CONTENT_PASS))
+    expect(sttPayload.format).toBe('pcm_s16le')
+    expect(sttPayload.sampleRate).toBe(16000)
+    expect(sttPayload.channels).toBe(1)
+    expect(atob(sttPayload.audioBase64).length).toBe(16000)
+
+    // Tablet answers with the Korean transcript -> confirmation screen.
+    await api(server.base, 'POST', '/kakao/event', {
+      type: 'stt_result',
+      cmdId: sttCmd.cmdId,
+      ok: true,
+      text: '오후 세 시에 봐',
+    })
+    await waitFor(() => bridge.content.includes('오후 세 시에 봐'), 3000, 'stt confirm screen')
+    expect(controller.getStatus().screen).toBe('stt_confirm')
+    expect(bridge.content).toContain('이렇게 보낼까요?')
+
+    // Tap confirms -> sends the transcript as a reply and shows the result.
+    bridge.emit({ sysEvent: {} })
+    await new Promise((r) => setTimeout(r, 120))
+    const pollBridge2 = await api(server.base, 'GET', '/kakao/poll?role=bridge&wait=0&cursor=0')
+    const sendCmd = pollBridge2.json.commands.find((c: any) => c.type === 'send')
+    expect(sendCmd).toBeTruthy()
+    expect(JSON.parse(await decryptText(sendCmd.blob, CONTENT_PASS))).toMatchObject({
+      roomId: '모임방',
+      text: '오후 세 시에 봐',
+    })
+    await api(server.base, 'POST', '/kakao/event', { type: 'send_result', cmdId: sendCmd.cmdId, ok: true })
+    await waitFor(() => bridge.content.includes('전송됨'), 3000, 'result screen')
+    expect(controller.getStatus().screen).toBe('result')
+
+    // Ring long press (LONG_PRESS_EVENT=9, eventSource=2) starts recording; release (10) ends it.
+    bridge.emit({ sysEvent: {} }) // result -> room
+    await waitFor(() => controller.getStatus().screen === 'room', 2000, 'back to room again')
+    bridge.emit({ sysEvent: { eventType: 9, eventSource: 2 } })
+    await waitFor(() => controller.getStatus().screen === 'recording', 2000, 'ring recording')
+    bridge.emit({ audioEvent: { audioPcm: new Uint8Array(8000) } })
+    bridge.emit({ sysEvent: { eventType: 10, eventSource: 2 } })
+    await waitFor(() => controller.getStatus().screen === 'stt_wait', 2000, 'ring release -> stt_wait')
+  })
+
+  it('shows the setup message when settings are incomplete', async () => {
+    const bridge = new FakeBridge()
+    const store = makeMemoryStore()
+    const controller = new GlassesController({
+      bridge: bridge as unknown as EvenAppBridge,
+      store,
+      settings: { serverUrl: 'https://example.com', accessKey: 'short', contentPass: '123' },
+    })
+    cleanups.push(() => controller.stop())
+    await controller.start()
+    expect(controller.getStatus().screen).toBe('setup')
+    expect(bridge.content).toContain('설정이 필요합니다')
+  })
+})

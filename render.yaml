@@ -1,0 +1,19 @@
+# Render Blueprint — deploy the relay server on Render's free plan.
+# In Render: New → Blueprint → pick the GitHub repo (this project folder) →
+# Render finds this file. Set ACCESS_KEY when prompted (12+ characters).
+services:
+  - type: web
+    name: kakao-even-g2-relay
+    runtime: docker
+    plan: free
+    region: singapore
+    rootDir: server
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: ACCESS_KEY
+        sync: false
+      - key: PORT
+        value: "10000"

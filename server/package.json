@@ -1,0 +1,16 @@
+{
+  "name": "kakao-even-g2-relay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Stage-1 relay server for KakaoTalk notifications on Even Realities G2 (encrypted in-memory state + long-poll).",
+  "main": "src/index.js",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test test/"
+  },
+  "dependencies": {}
+}

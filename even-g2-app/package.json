@@ -1,0 +1,25 @@
+{
+  "name": "kakao-even-g2-app",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Stage-1 KakaoTalk notification viewer + quick/voice reply for Even Realities G2",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "pack": "npm run build && evenhub pack app.json dist -o kakao-even-g2.ehpk",
+    "simulate": "evenhub-simulator http://localhost:5173"
+  },
+  "dependencies": {
+    "@evenrealities/even_hub_sdk": "0.0.16"
+  },
+  "devDependencies": {
+    "@evenrealities/evenhub-cli": "0.3.1",
+    "@types/node": "^22.20.8",
+    "typescript": "~5.7.3",
+    "vite": "^5.4.11",
+    "vitest": "^2.1.8"
+  }
+}

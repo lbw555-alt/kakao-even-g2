@@ -1,0 +1,38 @@
+{
+  "layout": "layout.json",
+  "config": {
+    "accessKey": {
+      "type": "string",
+      "source": { "localStorage": "kakaoAccessKey" },
+      "required": true
+    }
+  },
+  "interval": {
+    "seconds": 60
+  },
+  "data": {
+    "interval": 60,
+    "endpoint": "https://kakao-even-g2-relay.onrender.com/kakao/widget",
+    "request": {
+      "method": "GET",
+      "url": "https://kakao-even-g2-relay.onrender.com/kakao/widget",
+      "query": {
+        "accessKey": { "from": "config.accessKey" }
+      }
+    },
+    "responseMap": {
+      "summary": "$.summary"
+    }
+  },
+  "defaultData": {
+    "config": { "accessKey": "replace-with-server-access-key" },
+    "response": {
+      "summary": "카카오톡 · 안 읽음 0\n\n새 알림 없음"
+    }
+  },
+  "bindings": {
+    "summary": {
+      "from": "data.summary"
+    }
+  }
+}

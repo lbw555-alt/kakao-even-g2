@@ -1,0 +1,28 @@
+# Node
+node_modules/
+dist/
+*.log
+.env
+.env.*
+!.env.example
+
+# Android / Gradle
+.gradle/
+.kotlin/
+?/
+android-bridge/build/
+android-bridge/app/build/
+android-bridge/local.properties
+*.iml
+.idea/
+captures/
+
+# Packaged app
+*.ehpk
+
+# Build outputs (reproduced by CI; distributed via chat)
+artifacts/
+
+# OS
+.DS_Store
+Thumbs.db
