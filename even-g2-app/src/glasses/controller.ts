@@ -72,6 +72,10 @@ export interface GlassesControllerOptions {
 
 const ROOM_PAGE_FOOTER = '탭: 답장메뉴 · 링 길게: 음성 · 두 번: 목록'
 const ROOM_PAGE_SEPARATOR = '────────────────'
+// Even Hub SDK 0.0.16 limits: create/rebuild text containers accept at most
+// 1,000 characters; textContainerUpgrade accepts at most 2,000.
+const MAX_REBUILD_TEXT_CHARS = 1000
+const MAX_UPGRADE_TEXT_CHARS = 2000
 
 function concatBytes(chunks: Uint8Array[]): Uint8Array {
   const total = chunks.reduce((sum, c) => sum + c.length, 0)
@@ -556,6 +560,8 @@ export class GlassesController {
   }
 
   private handleScroll(delta: number): void {
+    // A room is now a single scrollable TextContainer page: the firmware scrolls
+    // the text natively and there are no previous/next pages to switch to.
     if (this.screen !== 'room' || this.pages.length <= 1) return
     const next = Math.min(this.pages.length - 1, Math.max(0, this.pageIndex + delta))
     if (next === this.pageIndex) return
@@ -971,8 +977,20 @@ export class GlassesController {
       containerID: 1,
       containerName: 'main',
       isEventCapture: 1,
-      content: content.slice(0, 1000),
+      content: content.slice(0, MAX_REBUILD_TEXT_CHARS),
     })
+  }
+
+  private upgradeMainText(content: string): Promise<boolean> {
+    return this.bridge.textContainerUpgrade(
+      new TextContainerUpgrade({
+        containerID: 1,
+        containerName: 'main',
+        content: content.slice(0, MAX_UPGRADE_TEXT_CHARS),
+        contentOffset: 0,
+        contentLength: 0,
+      }),
+    )
   }
 
   private serialize<T>(task: () => Promise<T>): Promise<T> {
@@ -1023,19 +1041,16 @@ export class GlassesController {
         return
       }
       if (this.lastLayoutKey !== spec.layoutKey) {
+        // rebuildPageContainer accepts at most 1,000 chars per TextContainer, so
+        // long conversations are finished in place with a 2,000-char upgrade.
         await this.bridge.rebuildPageContainer(this.buildRebuildContainer(spec))
         this.lastLayoutKey = spec.layoutKey
+        if (spec.content.length > MAX_REBUILD_TEXT_CHARS) {
+          await this.upgradeMainText(spec.content)
+        }
         return
       }
-      await this.bridge.textContainerUpgrade(
-        new TextContainerUpgrade({
-          containerID: 1,
-          containerName: 'main',
-          content: spec.content.slice(0, 2000),
-          contentOffset: 0,
-          contentLength: 0,
-        }),
-      )
+      await this.upgradeMainText(spec.content)
     })
   }
 }

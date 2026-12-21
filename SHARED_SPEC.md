@@ -98,7 +98,7 @@ v1.<b64url(salt 16바이트)>.<b64url(iv 12바이트)>.<b64url(ciphertext || GCM
 - `memberCount`: 단톡방 인원수(없으면 `null`)
 - `unread`: 안 읽은 수 0~999
 - `canReply`: RemoteInput 답장 액션이 메모리에 보관돼 있으면 `true`
-- `messages`: 방마다 최근 최대 20개, 시간 오름차순. `sender`는 MessagingStyle/Person에서 얻지 못하면 생략(`null`)됩니다.
+- `messages`: 방마다 최근 최대 100개, 시간 오름차순. `sender`는 MessagingStyle/Person에서 얻지 못하면 생략(`null`)됩니다.
 - 방은 `updatedAt` 내림차순 정렬, 최대 30개.
 - 서버는 이 평문을 절대 보지 못하며, 암호문 봉투 문자열만 최신 1건 메모리에 보관합니다(디스크 저장 없음).
 
@@ -225,7 +225,7 @@ v1.<b64url(salt 16바이트)>.<b64url(iv 12바이트)>.<b64url(ciphertext || GCM
   - 길게 누르기: `LONG_PRESS_EVENT(9)` / `LONG_PRESS_RELEASE_EVENT(10)`, `eventSource`가 `TOUCH_EVENT_FROM_RING(2)`이면 R1 링
 - 동작
   - 대화방 목록: 항목 탭 → 방 열기, 두 번 탭 → `shutDownPageContainer(1)` 시스템 종료 확인
-  - 대화 보기: 탭 → 답장 메뉴, 스와이프 → 이전/최신 페이지, 두 번 탭 → 목록, 링 길게 누르기 → G2 마이크 녹음(`audioControl(true, AudioInputSource.Glasses)`) → 손 떼면 `stt` 명령 → 결과 확인 화면 → 탭으로 전송
+  - 대화 보기: 한 `TextContainer` 페이지에 최신 메시지부터 `[HH:mm] 보낸사람: 내용` 한 줄씩 쭉 표시(페이지 나눔 없음, 펌웨어가 스크롤, 본문은 TextContainer 상한에 맞춰 최신 메시지부터 최대 1,870자, 더 오래된 메시지는 `… 이전 메시지 더 있음`으로 표시). 탭 → 답장 메뉴, 두 번 탭 → 목록, 링 길게 누르기 → G2 마이크 녹음(`audioControl(true, AudioInputSource.Glasses)`) → 손 떼면 `stt` 명령 → 결과 확인 화면 → 탭으로 전송
   - 답장 메뉴: 빠른 답장 5개(`네`, `오케이`, `지금 확인할게요`, `나중에 연락할게요`, `고마워요`) + `음성 답장`(길게 누르기가 안 될 때의 대체 경로) + `목록으로`
 - 이모지: 글꼴에 없는 그림문자는 `(웃음)`, `(하트)`, `(좋아요)` 등으로 치환하고, 표에 없는 그림문자는 `(이모지)`로 치환합니다 (`src/lib/emoji.ts`)
 
@@ -248,6 +248,6 @@ v1.<b64url(salt 16바이트)>.<b64url(iv 12바이트)>.<b64url(ciphertext || GCM
 | 요청 본문 최대 | 6 MB (`stt` 60초 PCM + 봉투 포함) |
 | 상태 보관 | 메모리 최신 1건 (`blob` 최대 5,000,000자) |
 | 역할별 큐 | 최대 200건 (오래된 것부터 삭제) |
-| 방/메시지 | 방 최대 30개, 방당 메시지 최대 20개 |
+| 방/메시지 | 방 최대 30개, 방당 메시지 최대 100개 |
 | 위젯 | 방 최대 8개, 요약 줄 최대 6방, 초기 텍스트 32 UTF-8 바이트, 갱신 텍스트 512 UTF-8 바이트 |
 | 녹음 | 최대 60초 (16 kHz·16 bit 모노 = 1,920,000 바이트) |

@@ -18,12 +18,12 @@ npm run simulate   # 선택: Even Hub 시뮬레이터 (위젯·실기기 알림�
 - `src/settings.ts` — 휴대폰 Even 앱 WebView에 보이는 설정 화면(서버 주소, 서버 비밀번호, 내용 암호, 연결 상태·`태블릿이 꺼져 있음` 안내, 준비 순서 안내)
 - `src/glasses/controller.ts` — G2 화면과 입력 처리
   - 대화방 목록: `ListContainer`(항목 탭 → 방 열기, 두 번 탭 → 종료 확인), 단톡방 인원수·안 읽은 수·시각 표시, 이모지 텍스트 치환
-  - 대화 보기: `TextContainer` 페이지(스와이프로 이전/최신), 탭 → 답장 메뉴, 두 번 탭 → 목록
+  - 대화 보기: `TextContainer` 한 페이지에 최신 메시지부터 `[HH:mm] 보낸사람: 내용` 한 줄씩 쭉 표시(페이지 나눔 없음, 최신 메시지부터 최대 1,870자, 이후 펌웨어 스크롤), 탭 → 답장 메뉴, 두 번 탭 → 목록
   - 답장 메뉴: 빠른 답장 5개 + `음성 답장`(대체 경로) + `목록으로`
   - 음성 답장: 링 길게 누르기(`LONG_PRESS_EVENT`/`LONG_PRESS_RELEASE_EVENT`, `eventSource=TOUCH_EVENT_FROM_RING`) → `audioControl(true, AudioInputSource.Glasses)`로 PCM 수집 → 봉투 암호화 → `POST /kakao/cmd {type:"stt"}` → `stt_result` 수신 → 확인 화면 → 탭으로 전송
   - 25초 롱폴링 루프, 서버 `epoch` 변경 시 커서/상태 버전 리셋, 설정 저장 시 즉시 재연결
 - `src/lib/crypto.ts` — WebCrypto PBKDF2-SHA256(150,000) + AES-256-GCM, `v1.<salt>.<iv>.<ct>` (Android `Crypto.kt`와 공유 벡터)
-- `src/lib/format.ts` — 방 이름 정규화(인원수 접미사 제거), 목록 라벨, 대화 페이지 분할, 시간 표시
+- `src/lib/format.ts` — 방 이름 정규화(인원수 접미사 제거), 목록 라벨, 대화 한 페이지 포맷(최신 메시지 위·문자 상한), 시간 표시
 - `src/lib/emoji.ts` — 글꼴에 없는 이모지 → `(웃음)`, `(하트)`, `(좋아요)` … / 미등록 그림문자는 `(이모지)`
 - `src/lib/api.ts`, `protocol.ts`, `storage.ts` — 서버 클라이언트, 타입/검증, SDK 로컬 스토리지 래퍼
 - `public/widget/` — `manifest.json`(60초, `$.summary`), `layout.json`(Card 352×288 / Expanded 576×288), `fixture.json`

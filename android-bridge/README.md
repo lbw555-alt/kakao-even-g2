@@ -18,9 +18,9 @@
 
 | 클래스 | 역할 |
 |---|---|
-| `KakaoNotificationListener` | `NotificationListenerService`. `com.kakao.talk` 알림만 처리, `cancelNotification()`을 호출하지 않아 읽음 처리하지 않음 |
+| `KakaoNotificationListener` | `NotificationListenerService`. `com.kakao.talk` 알림만 처리, `cancelNotification()`을 호출하지 않아 읽음 처리하지 않음. 무음 알림(`Ranking` importance ≤ `IMPORTANCE_LOW`, `isAmbient`, 소리·진동 모두 없는 채널, `FLAG_GROUP_SUMMARY`)은 걸러냄 |
 | `RoomNameNormalizer` | `모임방 15명` / `모임방15명` / `모임방 (15명)`에서 인원수 접미사를 떼어 같은 방 키로 정규화 (안경 앱 `splitRoomName`과 동일) |
-| `RoomStore` | 방·최근 메시지(방당 20개)·안 읽은 수·RemoteInput 답장 핸들을 **메모리에만** 보관. 암호화된 상태 JSON과 평문 위젯 요약 JSON 생성 |
+| `RoomStore` | 방·최근 메시지(방당 100개)·안 읽은 수·RemoteInput 답장 핸들을 **메모리에만** 보관. 암호화된 상태 JSON과 평문 위젯 요약 JSON 생성 |
 | `Crypto` | PBKDF2-HMAC-SHA256 150,000회 + AES-256-GCM, `v1.<salt>.<iv>.<ct>` 봉투 (안경 앱과 공유 테스트 벡터 통과) |
 | `SpeechToText` | Android 13+ `RecognizerIntent.EXTRA_AUDIO_SOURCE`로 받은 PCM 파일을 `SpeechRecognizer(ko-KR)`에 넣어 텍스트 변환 |
 | `BridgeService` | 포그라운드 서비스(`specialUse`). `/kakao/poll?role=bridge` 25초 롱폴링, 명령 처리 후 `/kakao/event`, 알림 변경 시 `/kakao/state`(암호화)·`/kakao/widget`(평문 요약) 업로드. 서버 `epoch`가 바뀌면 커서 리셋 |

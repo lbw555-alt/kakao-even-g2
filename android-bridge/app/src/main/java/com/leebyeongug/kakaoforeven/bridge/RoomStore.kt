@@ -26,7 +26,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 object RoomStore {
     const val KAKAO_PACKAGE = "com.kakao.talk"
     private const val SELF_SENDER = "나"
-    private const val MAX_MESSAGES_PER_ROOM = 20
+    private const val MAX_MESSAGES_PER_ROOM = 100
     private const val MAX_ROOMS = 30
 
     data class StoredMessage(val sender: String?, val text: String, val time: Long)

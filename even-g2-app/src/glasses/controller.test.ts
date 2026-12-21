@@ -323,6 +323,58 @@ describe('GlassesController end-to-end with the real relay server', () => {
     await waitFor(() => controller.getStatus().screen === 'stt_wait', 2000, 'ring release -> stt_wait')
   })
 
+  it('shows a long conversation as one scrollable page without 1/3 page labels', async () => {
+    const server = await startRelay()
+    cleanups.push(() => server.close())
+
+    const base = new Date(2026, 11, 20, 12, 0).getTime()
+    const messages = Array.from({ length: 80 }, (_, i) => ({
+      sender: '민수',
+      text: `메시지 ${i + 1} ` + '가'.repeat(30),
+      time: base + i * 60_000,
+    }))
+    const stateBlob = await encryptText(
+      JSON.stringify({
+        v: 1,
+        updatedAt: base + 79 * 60_000,
+        rooms: [
+          {
+            id: '모임방',
+            name: '모임방',
+            memberCount: 15,
+            unread: 1,
+            updatedAt: base + 79 * 60_000,
+            canReply: true,
+            messages,
+          },
+        ],
+      }),
+      CONTENT_PASS,
+    )
+    await api(server.base, 'POST', '/kakao/state', { blob: stateBlob })
+
+    const bridge = new FakeBridge()
+    const store = makeMemoryStore()
+    const controller = new GlassesController({
+      bridge: bridge as unknown as EvenAppBridge,
+      store,
+      settings: { serverUrl: server.base, accessKey: ACCESS_KEY, contentPass: CONTENT_PASS },
+    })
+    cleanups.push(() => controller.stop())
+    await controller.start()
+    await waitFor(() => bridge.listItems.length === 1, 4000, 'room list')
+
+    bridge.emit({ listEvent: { containerID: 1, currentSelectItemIndex: 0 } })
+    // rebuildPageContainer caps content at 1,000 chars, so the full page follows via upgrade.
+    await waitFor(() => bridge.updates.length > 0 && bridge.content.includes('메시지 80'), 2000, 'long room page')
+    expect(controller.getStatus().screen).toBe('room')
+    expect(bridge.content.startsWith('모임방 (15명)\n')).toBe(true)
+    expect(bridge.content).not.toContain('1/2')
+    expect(bridge.content).toContain('메시지 80')
+    expect(bridge.content).toContain('… 이전 메시지 더 있음')
+    expect(Array.from(bridge.content).length).toBeLessThanOrEqual(2000)
+  })
+
   it('shows the setup message when settings are incomplete', async () => {
     const bridge = new FakeBridge()
     const store = makeMemoryStore()
