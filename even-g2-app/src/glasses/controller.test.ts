@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createRequire } from 'node:module'
-import type { EvenAppBridge } from '@evenrealities/even_hub_sdk'
+import { validateEvenHubPageContainer, type EvenAppBridge } from '@evenrealities/even_hub_sdk'
 import { GlassesController } from './controller'
+import { textWidthPx, WRAP_WIDTH } from '../lib/format'
 import { encryptText, decryptText } from '../lib/crypto'
 import type { Settings } from '../lib/protocol'
 import type { StorageBackend } from '../lib/storage'
@@ -48,9 +49,10 @@ class FakeBridge {
 
   async textContainerUpgrade(container: any): Promise<boolean> {
     this.updates.push(container)
-    if (this.page?.textObject?.[0]) {
-      this.page.textObject[0].content = container.content
-    }
+    const target = this.page?.textObject?.find(
+      (c: any) => c.containerID === container.containerID && c.containerName === container.containerName,
+    )
+    if (target) target.content = container.content
     return true
   }
 
@@ -68,14 +70,27 @@ class FakeBridge {
     for (const listener of [...this.listeners]) listener(event)
   }
 
-  get content(): string {
-    return this.page?.textObject?.[0]?.content ?? ''
+  /** The visible text container (`main`); the capture layer `evt` stays ' '. */
+  container(name: string): any {
+    return this.page?.textObject?.find((c: any) => c.containerName === name) ?? null
   }
 
-  get listItems(): string[] {
-    return this.page?.listObject?.[0]?.itemContainer?.itemName ?? []
+  get content(): string {
+    return this.container('main')?.content ?? ''
+  }
+
+  /** Visible lines of the current screen (header, separator, rows...). */
+  get lines(): string[] {
+    return this.content.split('\n')
   }
 }
+
+/** Swipe up: scroll event 1 (SCROLL_TOP_EVENT) moves the ▶ cursor down one row. */
+const SCROLL_UP = { textEvent: { eventType: 1 } }
+/** Swipe down: scroll event 2 (SCROLL_BOTTOM_EVENT) moves the ▶ cursor up one row. */
+const SCROLL_DOWN = { textEvent: { eventType: 2 } }
+/** One temple tap: protobuf omits CLICK_EVENT(0), so eventType is undefined. */
+const TAP = { sysEvent: {} }
 
 function makeMemoryStore(): StorageBackend & { data: Record<string, string> } {
   const data: Record<string, string> = {}
@@ -167,27 +182,48 @@ describe('GlassesController end-to-end with the real relay server', () => {
     cleanups.push(() => controller.stop())
     await controller.start()
 
-    // The initial loading text page is created, then the decrypted room list is rebuilt.
-    await waitFor(() => bridge.listItems.length === 1, 4000, 'room list')
-    expect(bridge.listItems[0]).toBe('모임방 (15명) · 2 · 10:31')
+    // The initial loading text page is created, then the decrypted room list is rebuilt
+    // with the cursor layout: transparent capture layer `evt` + visible `main`.
+    await waitFor(() => bridge.content.includes('모임방'), 4000, 'room list')
+    expect(validateEvenHubPageContainer(bridge.page)).toEqual({ valid: true })
+    expect(bridge.page.containerTotalNum).toBe(2)
+    const capture = bridge.container('evt')
+    const main = bridge.container('main')
+    expect(capture.isEventCapture).toBe(1)
+    expect(capture.content).toBe(' ')
+    expect(main.isEventCapture).toBe(0)
+    expect(main.containerID).toBe(2)
+    expect(bridge.lines).toEqual(['대화방 1/1 · 위아래: 이동 · 탭: 열기', '────────────────', '▶ 모임방 (15명) · 2 · 10:31'])
     // The state was posted by the "bridge" role, so the server reports it online.
     expect(controller.getStatus().bridgeOnline).toBe(true)
 
-    // Tap first room -> room view with message text and emoji replacement.
-    bridge.emit({ listEvent: { containerID: 1, containerName: 'rooms', currentSelectItemIndex: 0 } })
+    // Single tap opens the room under the ▶ cursor -> room view with message text and emoji replacement.
+    bridge.emit(TAP)
     await waitFor(() => bridge.content.includes('밥 먹자 (웃음)'), 2000, 'room view')
     expect(controller.getStatus().screen).toBe('room')
     expect(bridge.content).toContain('모임방 (15명)')
     expect(bridge.content).toContain('[10:30] 민수')
 
-    // Tap on the text container opens the reply menu (quick replies + voice + back).
-    bridge.emit({ sysEvent: {} }) // protobuf omits CLICK_EVENT(0) -> undefined
-    await waitFor(() => bridge.listItems.includes('목록으로'), 2000, 'reply menu')
+    // Tap on the text container opens the reply menu as a ▶ cursor list.
+    bridge.emit(TAP)
+    await waitFor(() => bridge.content.includes('목록으로'), 2000, 'reply menu')
     expect(controller.getStatus().screen).toBe('menu')
-    expect(bridge.listItems).toEqual(['네', '오케이', '지금 확인할게요', '나중에 연락할게요', '고마워요', '음성 답장', '목록으로'])
+    expect(bridge.container('evt').isEventCapture).toBe(1)
+    expect(bridge.container('main').isEventCapture).toBe(0)
+    expect(bridge.lines).toEqual([
+      '답장 보내기 · 모임방',
+      '────────────────',
+      '▶ 네',
+      '  오케이',
+      '  지금 확인할게요',
+      '  나중에 연락할게요',
+      '  고마워요',
+      '  음성 답장',
+      '  목록으로',
+    ])
 
-    // Select quick reply "네" (index 0 is omitted on the wire, so rely on the name fallback).
-    bridge.emit({ listEvent: { containerID: 2, containerName: 'menu-list', currentSelectItemName: '네' } })
+    // Tap selects the quick reply "네" under the cursor.
+    bridge.emit(TAP)
 
     // The tablet side polls /kakao/poll?role=bridge and receives the encrypted send command.
     await new Promise((r) => setTimeout(r, 120)) // let the event chain finish encrypting/posting
@@ -206,13 +242,14 @@ describe('GlassesController end-to-end with the real relay server', () => {
     expect(controller.getStatus().screen).toBe('result')
 
     // Tap returns to the room, which now includes the optimistically appended reply.
-    bridge.emit({ sysEvent: {} })
+    bridge.emit(TAP)
     await waitFor(() => controller.getStatus().screen === 'room', 2000, 'back to room')
     expect(bridge.content).toContain('네')
 
-    // Double tap: room -> list, list -> system exit confirmation dialog.
+    // Double tap: room -> list (cursor stays on the room just read), list -> system exit confirmation dialog.
     bridge.emit({ sysEvent: { eventType: 3 } })
     await waitFor(() => controller.getStatus().screen === 'list', 2000, 'back to list')
+    await waitFor(() => bridge.content.includes('▶ 모임방'), 2000, 'cursor back on room list')
     bridge.emit({ sysEvent: { eventType: 3 } })
     await waitFor(() => bridge.shutdownCalls.length === 1, 2000, 'shutdown call')
     expect(bridge.shutdownCalls[0]).toBe(1)
@@ -252,16 +289,18 @@ describe('GlassesController end-to-end with the real relay server', () => {
     })
     cleanups.push(() => controller.stop())
     await controller.start()
-    await waitFor(() => bridge.listItems.length === 1, 4000, 'room list')
+    await waitFor(() => bridge.content.includes('모임방'), 4000, 'room list')
 
-    bridge.emit({ listEvent: { containerID: 1, currentSelectItemIndex: 0 } })
+    bridge.emit(TAP)
     await waitFor(() => controller.getStatus().screen === 'room', 2000, 'room')
-    bridge.emit({ sysEvent: {} })
+    bridge.emit(TAP)
     await waitFor(() => controller.getStatus().screen === 'menu', 2000, 'menu')
-    await waitFor(() => bridge.listItems.includes('음성 답장'), 2000, 'menu rendered')
+    await waitFor(() => bridge.content.includes('음성 답장'), 2000, 'menu rendered')
 
-    // Choose the tap-triggered voice fallback (index 5) -> starts recording from glasses mic.
-    bridge.emit({ listEvent: { containerID: 2, currentSelectItemIndex: 5 } })
+    // Swipe up 5 times moves the ▶ cursor to the tap-triggered voice fallback (index 5).
+    for (let i = 0; i < 5; i += 1) bridge.emit(SCROLL_UP)
+    await waitFor(() => bridge.content.includes('▶ 음성 답장'), 2000, 'voice row selected')
+    bridge.emit(TAP)
     await waitFor(() => controller.getStatus().screen === 'recording', 2000, 'recording')
     await waitFor(() => bridge.audioControlCalls.length === 1, 1000, 'audioControl(true)')
     expect(bridge.audioControlCalls[0].isOpen).toBe(true)
@@ -362,9 +401,10 @@ describe('GlassesController end-to-end with the real relay server', () => {
     })
     cleanups.push(() => controller.stop())
     await controller.start()
-    await waitFor(() => bridge.listItems.length === 1, 4000, 'room list')
+    await waitFor(() => bridge.content.includes('모임방'), 4000, 'room list')
+    expect(bridge.lines[2]).toContain('▶ 모임방 (15명)')
 
-    bridge.emit({ listEvent: { containerID: 1, currentSelectItemIndex: 0 } })
+    bridge.emit(TAP)
     // rebuildPageContainer caps content at 1,000 chars, so the full page follows via upgrade.
     await waitFor(() => bridge.updates.length > 0 && bridge.content.includes('메시지 80'), 2000, 'long room page')
     expect(controller.getStatus().screen).toBe('room')
@@ -421,29 +461,31 @@ describe('GlassesController end-to-end with the real relay server', () => {
     })
     cleanups.push(() => controller.stop())
     await controller.start()
-    await waitFor(() => bridge.listItems.length === 2, 4000, 'room list')
-    expect(bridge.listItems[0]).toContain('모임방')
-    expect(bridge.listItems[1]).toContain('가족방')
+    await waitFor(() => bridge.content.includes('가족방'), 4000, 'room list')
+    expect(bridge.lines[2]).toContain('▶ 모임방')
+    expect(bridge.lines[3]).toContain('가족방')
 
     // Open 모임방 and read its messages — the legacy clearedUpTo entry does not trim them.
-    bridge.emit({ listEvent: { containerID: 1, currentSelectItemIndex: 0 } })
+    bridge.emit(TAP)
     await waitFor(() => controller.getStatus().screen === 'room', 2000, 'room view')
     await waitFor(() => bridge.content.includes('읽을 메시지'), 2000, 'room message')
     expect(bridge.content).toContain('첫 메시지')
 
-    // Opening the reply menu and coming back inside the room changes nothing.
-    bridge.emit({ sysEvent: {} })
+    // Opening the reply menu, moving the cursor to 목록으로 and tapping returns inside the room.
+    bridge.emit(TAP)
     await waitFor(() => controller.getStatus().screen === 'menu', 2000, 'reply menu')
-    bridge.emit({ listEvent: { containerID: 2, currentSelectItemIndex: 6 } }) // 목록으로 (back to room)
+    for (let i = 0; i < 6; i += 1) bridge.emit(SCROLL_UP)
+    await waitFor(() => bridge.content.includes('▶ 목록으로'), 2000, 'back row selected')
+    bridge.emit(TAP)
     await waitFor(() => controller.getStatus().screen === 'room', 2000, 'back to room')
     expect(store.data.kakaoClearedUpTo).toBe(legacyCleared)
 
     // Double tap: room -> list. The read room stays visible and no clearedUpTo is saved.
     bridge.emit({ sysEvent: { eventType: 3 } })
     await waitFor(() => controller.getStatus().screen === 'list', 2000, 'back to list')
-    await waitFor(() => bridge.listItems.length === 2, 2000, 'both rooms still listed')
-    expect(bridge.listItems[0]).toContain('모임방')
-    expect(bridge.listItems[1]).toContain('가족방')
+    await waitFor(() => bridge.content.includes('▶ 모임방'), 2000, 'both rooms still listed')
+    expect(bridge.lines[2]).toContain('▶ 모임방')
+    expect(bridge.lines[3]).toContain('가족방')
     expect(store.data.kakaoClearedUpTo).toBe(legacyCleared)
 
     // The room stays in the list after a restart, and reopening it shows the whole conversation.
@@ -457,11 +499,11 @@ describe('GlassesController end-to-end with the real relay server', () => {
     cleanups.push(() => controller2.stop())
     await controller2.start()
     await postState([roomA, roomB])
-    await waitFor(() => bridge2.listItems.length === 2, 4000, 'room still listed after restart')
-    expect(bridge2.listItems[0]).toContain('모임방')
-    expect(bridge2.listItems[1]).toContain('가족방')
+    await waitFor(() => bridge2.content.includes('가족방'), 4000, 'room still listed after restart')
+    expect(bridge2.lines[2]).toContain('▶ 모임방')
+    expect(bridge2.lines[3]).toContain('가족방')
 
-    bridge2.emit({ listEvent: { containerID: 1, currentSelectItemIndex: 0 } })
+    bridge2.emit(TAP)
     await waitFor(() => controller2.getStatus().screen === 'room', 2000, 'reopened room')
     await waitFor(() => bridge2.content.includes('읽을 메시지'), 2000, 'read message still visible')
     expect(bridge2.content).toContain('첫 메시지')
@@ -536,10 +578,79 @@ describe('GlassesController end-to-end with the real relay server', () => {
     cleanups.push(() => controller.stop())
     await controller.start()
 
-    await waitFor(() => bridge.listItems.length === 1, 4000, 'room list after restart')
-    expect(bridge.listItems[0]).toContain('가족방')
+    await waitFor(() => bridge.content.includes('가족방'), 4000, 'room list after restart')
+    expect(bridge.lines[2]).toContain('▶ 가족방')
     expect(controller.getStatus().screen).toBe('list')
     expect(pollStateVersions[0]).toBe('0')
+  })
+
+  it('moves the ▶ cursor with SCROLL events, keeps it in a 7-row window and opens the pointed room with one tap', async () => {
+    const server = await startRelay()
+    cleanups.push(() => server.close())
+
+    const t0 = new Date(2026, 11, 22, 9, 0).getTime()
+    // 12 rooms, newest first: 방1 is newest (row 0), 방12 is oldest.
+    const rooms = Array.from({ length: 12 }, (_, i) => ({
+      id: `방${i + 1}`,
+      name: `방${i + 1}`,
+      memberCount: 3,
+      unread: i + 1,
+      updatedAt: t0 - i * 60_000,
+      canReply: true,
+      messages: [{ sender: '민수', text: `${i + 1}번 방 메시지`, time: t0 - i * 60_000 }],
+    }))
+    const blob = await encryptText(JSON.stringify({ v: 1, updatedAt: t0, rooms }), CONTENT_PASS)
+    expect((await api(server.base, 'POST', '/kakao/state', { blob })).status).toBe(200)
+
+    const bridge = new FakeBridge()
+    const store = makeMemoryStore()
+    const controller = new GlassesController({
+      bridge: bridge as unknown as EvenAppBridge,
+      store,
+      settings: { serverUrl: server.base, accessKey: ACCESS_KEY, contentPass: CONTENT_PASS },
+    })
+    cleanups.push(() => controller.stop())
+    await controller.start()
+    await waitFor(() => bridge.content.includes('방1'), 4000, 'room list')
+
+    // Header + separator + 7 rows = 9 lines, all within the G2 text area.
+    expect(controller.getStatus().screen).toBe('list')
+    expect(bridge.lines).toHaveLength(9)
+    expect(bridge.lines[0]).toBe('대화방 1/12 · 위아래: 이동 · 탭: 열기')
+    expect(bridge.lines[2]).toBe('▶ 방1 (3명) · 1 · 09:00')
+    expect(bridge.lines[8]).toContain('방7')
+    for (const line of bridge.lines) expect(textWidthPx(line)).toBeLessThanOrEqual(WRAP_WIDTH)
+
+    // Swipe up (SCROLL_TOP_EVENT) moves the cursor down; the window follows it.
+    bridge.emit(SCROLL_UP)
+    await waitFor(() => bridge.content.includes('▶ 방2'), 2000, 'cursor on 방2')
+    for (let i = 0; i < 4; i += 1) bridge.emit(SCROLL_UP)
+    await waitFor(() => bridge.content.includes('▶ 방6'), 2000, 'cursor on 방6')
+    expect(bridge.lines[0]).toBe('대화방 6/12 · 위아래: 이동 · 탭: 열기')
+
+    // Swipe down (SCROLL_BOTTOM_EVENT) moves it back and clamps at the first row.
+    bridge.emit(SCROLL_DOWN)
+    await waitFor(() => bridge.content.includes('▶ 방5'), 2000, 'cursor back on 방5')
+    for (let i = 0; i < 10; i += 1) bridge.emit(SCROLL_DOWN)
+    await waitFor(() => bridge.content.includes('▶ 방1'), 2000, 'cursor clamped on 방1')
+
+    // Go to the 9th room (off the first window) and open it with a single tap.
+    for (let i = 0; i < 8; i += 1) bridge.emit(SCROLL_UP)
+    await waitFor(() => bridge.content.includes('▶ 방9'), 2000, 'cursor on 방9')
+    expect(bridge.lines).toHaveLength(9)
+    bridge.emit(TAP)
+    await waitFor(() => controller.getStatus().screen === 'room', 2000, 'room opened by tap')
+    await waitFor(() => bridge.content.includes('9번 방 메시지'), 2000, 'room 9 content')
+
+    // Back to the list: the cursor stays on the room that was just read.
+    bridge.emit({ sysEvent: { eventType: 3 } })
+    await waitFor(() => controller.getStatus().screen === 'list', 2000, 'back to list')
+    await waitFor(() => bridge.content.includes('▶ 방9'), 2000, 'cursor kept on 방9')
+
+    // A ListContainer-style listEvent still selects the room (compatibility).
+    bridge.emit({ listEvent: { containerID: 1, currentSelectItemIndex: 1 } })
+    await waitFor(() => controller.getStatus().screen === 'room', 2000, 'room opened by listEvent')
+    await waitFor(() => bridge.content.includes('2번 방 메시지'), 2000, 'room 2 content')
   })
 
   it('shows the setup message when settings are incomplete', async () => {

@@ -7,6 +7,9 @@ import {
   formatRoomItem,
   sortRooms,
   splitRoomName,
+  textWidthPx,
+  truncateToWidth,
+  WRAP_WIDTH,
 } from './format'
 import type { Room } from './protocol'
 
@@ -57,6 +60,17 @@ describe('room list labels', () => {
   it('builds a header with member count and page indicator', () => {
     expect(formatRoomHeader(room({ memberCount: 15 }), 0, 3)).toBe('모임방 (15명) · 1/3')
     expect(formatRoomHeader(room({}), 0, 1)).toBe('모임방')
+  })
+
+  it('truncates a long list row to the G2 text width with an ellipsis', () => {
+    const prefix = '▶ '
+    const longName = formatRoomItem(room({ name: '가'.repeat(60), memberCount: 15, unread: 2 }))
+    const row = prefix + truncateToWidth(longName, WRAP_WIDTH - textWidthPx(prefix))
+    expect(textWidthPx(row)).toBeLessThanOrEqual(WRAP_WIDTH)
+    expect(row.startsWith('▶ 가가')).toBe(true)
+    expect(row.endsWith('…')).toBe(true)
+    // Short rows are left untouched.
+    expect(truncateToWidth('▶ 모임방 (15명) · 2 · 10:31', WRAP_WIDTH)).toBe('▶ 모임방 (15명) · 2 · 10:31')
   })
 })
 

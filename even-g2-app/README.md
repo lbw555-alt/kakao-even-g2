@@ -17,9 +17,9 @@ npm run simulate   # 선택: Even Hub 시뮬레이터 (위젯·실기기 알림�
 - `app.json` — package_id `com.leebyeongug.kakaoeveng2`, 이름 `G2 카카오톡 알림`, `min_app_version 2.5.0`(위젯 + 롱프레스), `min_sdk_version 0.0.16`, 권한 `network`(Render 도메인 화이트리스트) + `g2-microphone`
 - `src/settings.ts` — 휴대폰 Even 앱 WebView에 보이는 설정 화면(서버 주소, 서버 비밀번호, 내용 암호, 연결 상태·`태블릿이 꺼져 있음` 안내, 준비 순서 안내)
 - `src/glasses/controller.ts` — G2 화면과 입력 처리
-  - 대화방 목록: `ListContainer`(항목 탭 → 방 열기, 두 번 탭 → 종료 확인), 단톡방 인원수·안 읽은 수·시각 표시, 이모지 텍스트 치환
-  - 대화 보기: `TextContainer` 한 페이지에 최신 메시지부터 `[HH:mm] 보낸사람: 내용` 한 줄씩 쭉 표시(페이지 나눔 없음, 최신 메시지부터 최대 1,870자, 이후 펌웨어 스크롤), 탭 → 답장 메뉴, 두 번 탭 → 목록
-  - 답장 메뉴: 빠른 답장 5개 + `음성 답장`(대체 경로) + `목록으로`
+  - 대화방 목록: `▶` 커서 리스트(576×288 `TextContainer` 2개 — 투명 캡처 레이어 `evt` `isEventCapture: 1` + 보이는 `main` `isEventCapture: 0`를 `textContainerUpgrade`로 갱신). 위/아래 스와이프(`SCROLL_TOP_EVENT`/`SCROLL_BOTTOM_EVENT`)로 커서 이동, 한 번 탭(`CLICK_EVENT`)으로 커서의 방 열기, 두 번 탭 → 종료 확인. 헤더 + 구분선 + 7줄 창, 단톡방 인원수·안 읽은 수·시각 표시, 이모지 텍스트 치환, 줄 폭 560px로 미리 자름
+  - 대화 보기: `TextContainer` 한 페이지(id 1 `main`, `isEventCapture: 1`)에 최신 메시지부터 `[HH:mm] 보낸사람: 내용` 한 줄씩 쭉 표시(페이지 나눔 없음, 최신 메시지부터 최대 1,870자, 이후 펌웨어 스크롤), 탭 → 답장 메뉴, 두 번 탭 → 목록
+  - 답장 메뉴: 목록과 같은 `▶` 커서 리스트(헤더 `답장 보내기 · 방이름` + 구분선 + 7줄). 빠른 답장 5개 + `음성 답장`(대체 경로) + `목록으로` — 스와이프로 커서 이동, 탭으로 선택
   - 음성 답장: 링 길게 누르기(`LONG_PRESS_EVENT`/`LONG_PRESS_RELEASE_EVENT`, `eventSource=TOUCH_EVENT_FROM_RING`) → `audioControl(true, AudioInputSource.Glasses)`로 PCM 수집 → 봉투 암호화 → `POST /kakao/cmd {type:"stt"}` → `stt_result` 수신 → 확인 화면 → 탭으로 전송
   - 25초 롱폴링 루프, 서버 `epoch` 변경 시 커서/상태 버전 리셋, 설정 저장 시 즉시 재연결
 - `src/lib/crypto.ts` — WebCrypto PBKDF2-SHA256(150,000) + AES-256-GCM, `v1.<salt>.<iv>.<ct>` (Android `Crypto.kt`와 공유 벡터)

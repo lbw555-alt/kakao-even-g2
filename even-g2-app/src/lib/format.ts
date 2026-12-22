@@ -50,6 +50,55 @@ export function limitChars(value: string, max: number): string {
   return chars.slice(0, Math.max(0, max - 1)).join('') + '…'
 }
 
+/**
+ * Even G2 display geometry (Even Hub docs: 576×288 px canvas, fixed 27 px line
+ * height). A full-screen TextContainer with paddingLength 4 has a 568×280 px
+ * inner area, so 10 lines of 27 px fit and the firmware never has to wrap a
+ * line we already fitted. Widths are the G2 firmware font advances (measured
+ * with @evenrealities/pretext for codepoints 32..126; Hangul 18 px).
+ */
+export const SCREEN_INNER_WIDTH = 568
+export const WRAP_WIDTH = SCREEN_INNER_WIDTH - 8 // 560
+
+const ASCII_WIDTHS = [
+  5, 4, 6, 15, 13, 14, 16, 4, 7, 7, 8, 10, 5, 10, 5, 8, 12, 8, 12, 12, 13, 12, 12, 13, 12, 12, 4, 5, 10, 10, 10,
+  12, 17, 14, 12, 12, 12, 11, 11, 12, 12, 6, 9, 12, 10, 16, 12, 12, 12, 12, 12, 12, 12, 12, 14, 16, 14, 14, 13,
+  7, 8, 7, 10, 9, 4, 12, 11, 11, 11, 11, 10, 11, 11, 4, 7, 10, 4, 16, 11, 11, 11, 11, 8, 11, 8, 12, 12, 16, 12,
+  12, 10, 9, 4, 9, 16,
+]
+
+export function charWidthPx(ch: string): number {
+  const cp = ch.codePointAt(0) ?? 0
+  if (cp >= 32 && cp <= 126) return ASCII_WIDTHS[cp - 32]
+  if (cp >= 0xac00 && cp <= 0xd7a3) return 18 // Hangul syllables
+  if (cp >= 0x0400 && cp <= 0x04ff) return 22 // Cyrillic
+  if (cp === 0x263a || cp === 0x2728 || cp === 0x2764) return 24
+  if (cp < 32) return 0
+  return 20 // CJK, kana, fullwidth punctuation, symbols
+}
+
+export function textWidthPx(value: string): number {
+  let width = 0
+  for (const ch of value) width += charWidthPx(ch)
+  return width
+}
+
+/** Shorten a single line so it fits within `maxPx` pixels, appending '…'. */
+export function truncateToWidth(value: string, maxPx: number = WRAP_WIDTH): string {
+  if (textWidthPx(value) <= maxPx) return value
+  const ellipsis = '…'
+  const budget = maxPx - charWidthPx(ellipsis)
+  let out = ''
+  let width = 0
+  for (const ch of value) {
+    const cw = charWidthPx(ch)
+    if (width + cw > budget) break
+    out += ch
+    width += cw
+  }
+  return out.replace(/\s+$/, '') + ellipsis
+}
+
 /** Label for one item of the G2 room list (max 64 chars per firmware rule). */
 export function formatRoomItem(room: Room): string {
   const member = room.memberCount ? ` (${room.memberCount}명)` : ''

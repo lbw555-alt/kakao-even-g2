@@ -214,8 +214,9 @@ v1.<b64url(salt 16바이트)>.<b64url(iv 12바이트)>.<b64url(ciphertext || GCM
 
 ## 9. 안경 UI 규격 (Even Hub SDK 0.0.16, 캔버스 576×288)
 
-- 컨테이너: `TextContainer`(id 1, name `main`, 0,0, 576×288, `isEventCapture: 1`) 또는 `ListContainer`(id 1, name `rooms`, 같은 크기, `isEventCapture: 1`)
-- 답장 메뉴: 제목 `TextContainer`(id 1, `menu-title`, `isEventCapture: 0`, `zOrderIndex: 1`) + `ListContainer`(id 2, `menu-list`, `isEventCapture: 1`, `zOrderIndex: 2`)
+- 컨테이너(대화 보기·상태 화면, `text` 레이아웃): `TextContainer`(id 1, name `main`, 0,0, 576×288, `isEventCapture: 1`) 1개 — 긴 대화는 펌웨어가 스크롤
+- 컨테이너(대화방 목록·답장 메뉴, `cursor` 레이아웃): 투명 캡처 레이어 `TextContainer`(id 1, name `evt`, content `' '`, `isEventCapture: 1`, `zOrderIndex: 1`) + 보이는 `TextContainer`(id 2, name `main`, `isEventCapture: 0`, `zOrderIndex: 2`) — 탭/스와이프는 `evt`가 받고 `main`만 `textContainerUpgrade`로 갱신한다(스크롤 흔들림 없음, `listEvent` 의존 없음)
+- 커서 리스트: 헤더 + `────────────────` + 최대 7줄 창(`▶ ` 현재 줄, `  ` 나머지), 줄마다 560px 폭으로 잘라 펌웨어 줄바꿈 없음
 - `zOrderIndex`는 한 페이지에서 모든 컨테이너에 설정하거나 전부 생략해야 하며 중복 불가
 - `containerName` 16자 이하, 리스트 항목 최대 20개·항목당 64자, 텍스트 컨테이너 생성/재구성 1000자·업그레이드 2000자
 - `createStartUpPageContainer`는 앱 시작 시 1회, 이후 화면 전환은 `rebuildPageContainer`, 같은 텍스트 레이아웃 내 갱신은 `textContainerUpgrade`
@@ -224,9 +225,9 @@ v1.<b64url(salt 16바이트)>.<b64url(iv 12바이트)>.<b64url(ciphertext || GCM
   - 리스트 컨테이너: 항목 탭은 `listEvent.currentSelectItemIndex`, 두 번 탭은 `sysEvent`
   - 길게 누르기: `LONG_PRESS_EVENT(9)` / `LONG_PRESS_RELEASE_EVENT(10)`, `eventSource`가 `TOUCH_EVENT_FROM_RING(2)`이면 R1 링
 - 동작
-  - 대화방 목록: 항목 탭 → 방 열기, 두 번 탭 → `shutDownPageContainer(1)` 시스템 종료 확인
+  - 대화방 목록: 스와이프(`SCROLL_TOP_EVENT`=다음 줄, `SCROLL_BOTTOM_EVENT`=이전 줄)로 `▶` 커서 이동, 한 번 탭(`CLICK_EVENT`) → 커서의 방 열기, 두 번 탭 → `shutDownPageContainer(1)` 시스템 종료 확인. `listEvent.currentSelectItemIndex`도 같은 선택으로 호환 처리
   - 대화 보기: 한 `TextContainer` 페이지에 최신 메시지부터 `[HH:mm] 보낸사람: 내용` 한 줄씩 쭉 표시(페이지 나눔 없음, 펌웨어가 스크롤, 본문은 TextContainer 상한에 맞춰 최신 메시지부터 최대 1,870자, 더 오래된 메시지는 `… 이전 메시지 더 있음`으로 표시). 탭 → 답장 메뉴, 두 번 탭 → 목록, 링 길게 누르기 → G2 마이크 녹음(`audioControl(true, AudioInputSource.Glasses)`) → 손 떼면 `stt` 명령 → 결과 확인 화면 → 탭으로 전송
-  - 답장 메뉴: 빠른 답장 5개(`네`, `오케이`, `지금 확인할게요`, `나중에 연락할게요`, `고마워요`) + `음성 답장`(길게 누르기가 안 될 때의 대체 경로) + `목록으로`
+  - 답장 메뉴(같은 `cursor` 레이아웃): 스와이프로 `▶` 커서 이동, 탭으로 선택. 빠른 답장 5개(`네`, `오케이`, `지금 확인할게요`, `나중에 연락할게요`, `고마워요`) + `음성 답장`(길게 누르기가 안 될 때의 대체 경로) + `목록으로`
 - 이모지: 글꼴에 없는 그림문자는 `(웃음)`, `(하트)`, `(좋아요)` 등으로 치환하고, 표에 없는 그림문자는 `(이모지)`로 치환합니다 (`src/lib/emoji.ts`)
 
 ## 10. 위젯 (Even Widget, `public/widget/`)

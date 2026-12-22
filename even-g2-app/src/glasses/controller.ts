@@ -2,10 +2,9 @@ import {
   AudioInputSource,
   CreateStartUpPageContainer,
   EventSourceType,
-  ListContainerProperty,
-  ListItemContainerProperty,
   OsEventTypeList,
   RebuildPageContainer,
+  StartUpPageCreateResult,
   TextContainerProperty,
   TextContainerUpgrade,
   type EvenAppBridge,
@@ -20,6 +19,9 @@ import {
   formatTimeSeconds,
   limitChars,
   sortRooms,
+  textWidthPx,
+  truncateToWidth,
+  WRAP_WIDTH,
 } from '../lib/format'
 import {
   MENU_BACK,
@@ -48,9 +50,20 @@ type Screen =
   | 'result'
   | 'error'
 
-type PageSpec =
-  | { kind: 'text'; layoutKey: string; content: string }
-  | { kind: 'list'; layoutKey: string; items: string[]; title?: string }
+/**
+ * `text`   — one full-screen visible TextContainer (`main`, isEventCapture 1):
+ *            the firmware scrolls long conversation pages natively.
+ * `cursor` — two full-screen TextContainers: a transparent capture layer
+ *            (`evt`, content ' ', isEventCapture 1) that receives every
+ *            tap/swipe, and the visible `main` (isEventCapture 0) written with
+ *            textContainerUpgrade. Used for the room list and reply menu so a
+ *            swipe is always a clean SCROLL event (no listEvent dependency, no
+ *            scroll-bounce) and a single tap (CLICK_EVENT) opens the item
+ *            under the ▶ cursor.
+ */
+type LayoutKey = 'text' | 'cursor'
+
+type PageSpec = { layoutKey: LayoutKey; content: string }
 
 export interface ControllerStatusSnapshot {
   screen: Screen
@@ -76,6 +89,20 @@ const ROOM_PAGE_SEPARATOR = '────────────────'
 // 1,000 characters; textContainerUpgrade accepts at most 2,000.
 const MAX_REBUILD_TEXT_CHARS = 1000
 const MAX_UPGRADE_TEXT_CHARS = 2000
+
+// Cursor layout containers. `evt` is the only input-capturing container and
+// holds nothing but a space, so the firmware never scrolls or bounces it.
+const CAPTURE_CONTAINER_ID = 1
+const CAPTURE_CONTAINER_NAME = 'evt'
+const MAIN_CONTAINER_ID = 2
+const MAIN_CONTAINER_NAME = 'main'
+// `text` layout keeps the single capturing container as id 1 named `main`.
+const TEXT_MAIN_CONTAINER_ID = 1
+
+// G2 fits 10 lines (568×280 px, 27 px/line): header + separator + rows.
+const LIST_ROWS = 7
+const MENU_ROWS = 7
+const MAX_LIST_ROOMS = 20
 
 function concatBytes(chunks: Uint8Array[]): Uint8Array {
   const total = chunks.reduce((sum, c) => sum + c.length, 0)
@@ -117,6 +144,8 @@ export class GlassesController {
   private pages: string[] = []
   private pageIndex = 0
   private menuItems: string[] = []
+  private listIndex = 0
+  private menuIndex = 0
   private sttText = ''
   private resultMessage = ''
   private resultBackScreen: Screen = 'room'
@@ -137,7 +166,8 @@ export class GlassesController {
   private lastPollAt: number | null = null
 
   private pageCreated = false
-  private lastLayoutKey: string | null = null
+  private lastLayoutKey: LayoutKey | null = null
+  private lastRenderedContent: string | null = null
   private renderTimer: ReturnType<typeof setTimeout> | null = null
   private renderQueued = false
   private renderRequested = false
@@ -189,6 +219,9 @@ export class GlassesController {
     this.currentRoomId = null
     this.pages = []
     this.pageIndex = 0
+    this.menuItems = []
+    this.listIndex = 0
+    this.menuIndex = 0
     this.pending = null
     this.cursor = 0
     this.stateVersion = 0
@@ -322,6 +355,7 @@ export class GlassesController {
       const plain = await decryptText(blob, this.settings.contentPass)
       const payload = parseStatePayload(plain)
       this.rooms = sortRooms(payload.rooms)
+      this.listIndex = this.clampListIndex(this.listIndex)
       if (this.currentRoomId && !this.rooms.some((r) => r.id === this.currentRoomId)) {
         this.currentRoomId = null
         if (this.screen === 'room' || this.screen === 'menu' || this.screen === 'stt_confirm') {
@@ -509,20 +543,31 @@ export class GlassesController {
 
   private async handleClick(): Promise<void> {
     switch (this.screen) {
-      case 'list':
-        if (this.rooms.length === 0) {
+      case 'list': {
+        const rooms = this.listRooms()
+        if (rooms.length === 0) {
           // empty-state text screen: tap refreshes the view (polling keeps running)
           this.scheduleRender()
+          return
         }
+        // One tap opens the room under the ▶ cursor.
+        const idx = this.clampListIndex(this.listIndex)
+        const room = rooms[idx]
+        if (room) this.openRoom(room)
         return
+      }
       case 'room': {
         if (this.recording) {
           if (this.recording.via === 'tap') await this.finishRecording()
           return
         }
-        this.menuItems = [...QUICK_REPLIES, MENU_VOICE, MENU_BACK]
-        this.screen = 'menu'
-        this.scheduleRender()
+        this.openMenu()
+        return
+      }
+      case 'menu': {
+        const items = this.currentMenuItems()
+        const idx = Math.min(items.length - 1, Math.max(0, this.menuIndex))
+        await this.activateMenuItem(items[idx] ?? '')
         return
       }
       case 'recording':
@@ -544,9 +589,10 @@ export class GlassesController {
     }
   }
 
+  /** Kept for compatibility: a ListContainer's listEvent selects the same item. */
   private async handleListSelect(index: number, itemName?: string): Promise<void> {
     if (this.screen === 'list') {
-      const visible = this.visibleRooms()
+      const visible = this.listRooms()
       let room: Room | undefined = visible[index]
       if (!room && itemName) room = visible.find((r) => formatRoomItem(r) === itemName)
       if (!room) return
@@ -554,28 +600,68 @@ export class GlassesController {
       return
     }
     if (this.screen === 'menu') {
-      const room = this.getCurrentRoom()
-      if (!room) {
+      if (!this.getCurrentRoom()) {
         this.returnToList()
         return
       }
-      const selected = this.menuItems[index] ?? itemName ?? ''
-      if (selected === MENU_BACK) {
-        this.screen = 'room'
-        this.scheduleRender()
-        return
-      }
-      if (selected === MENU_VOICE) {
-        await this.startRecording('tap')
-        return
-      }
-      if (selected) await this.sendText(selected)
+      const items = this.currentMenuItems()
+      const selected = items[index] ?? itemName ?? ''
+      if (index >= 0 && index < items.length) this.menuIndex = index
+      await this.activateMenuItem(selected)
     }
   }
 
+  private openMenu(): void {
+    this.menuItems = [...QUICK_REPLIES, MENU_VOICE, MENU_BACK]
+    this.menuIndex = 0
+    this.screen = 'menu'
+    this.scheduleRender()
+  }
+
+  private async activateMenuItem(selected: string): Promise<void> {
+    if (!this.getCurrentRoom()) {
+      this.returnToList()
+      return
+    }
+    if (!selected) return
+    if (selected === MENU_BACK) {
+      this.screen = 'room'
+      this.scheduleRender()
+      return
+    }
+    if (selected === MENU_VOICE) {
+      await this.startRecording('tap')
+      return
+    }
+    await this.sendText(selected)
+  }
+
+  private currentMenuItems(): string[] {
+    if (this.menuItems.length === 0) this.menuItems = [...QUICK_REPLIES, MENU_VOICE, MENU_BACK]
+    return this.menuItems
+  }
+
   private handleScroll(delta: number): void {
-    // A room is now a single scrollable TextContainer page: the firmware scrolls
-    // the text natively and there are no previous/next pages to switch to.
+    if (this.screen === 'list') {
+      const rooms = this.listRooms()
+      if (rooms.length === 0) return
+      const next = Math.min(rooms.length - 1, Math.max(0, this.listIndex + delta))
+      if (next === this.listIndex) return
+      this.listIndex = next
+      this.scheduleRender()
+      return
+    }
+    if (this.screen === 'menu') {
+      const items = this.currentMenuItems()
+      if (items.length === 0) return
+      const next = Math.min(items.length - 1, Math.max(0, this.menuIndex + delta))
+      if (next === this.menuIndex) return
+      this.menuIndex = next
+      this.scheduleRender()
+      return
+    }
+    // A room is a single natively scrollable TextContainer page: the firmware
+    // scrolls the text itself and there are no previous/next pages to switch to.
     if (this.screen !== 'room' || this.pages.length <= 1) return
     const next = Math.min(this.pages.length - 1, Math.max(0, this.pageIndex + delta))
     if (next === this.pageIndex) return
@@ -584,6 +670,8 @@ export class GlassesController {
   }
 
   private openRoom(room: Room): void {
+    const idx = this.listRooms().findIndex((r) => r.id === room.id)
+    if (idx >= 0) this.listIndex = idx
     this.currentRoomId = room.id
     this.pages = buildConversationPages(this.unreadRoom(room))
     this.pageIndex = 0
@@ -747,12 +835,29 @@ export class GlassesController {
     return this.rooms
   }
 
+  /** Rooms shown in the cursor list (same 20-room cap as before v0.3.3). */
+  private listRooms(): Room[] {
+    return this.visibleRooms().slice(0, MAX_LIST_ROOMS)
+  }
+
+  private clampListIndex(index: number): number {
+    const count = this.listRooms().length
+    if (count === 0) return 0
+    const clamped = Math.min(count - 1, Math.max(0, index))
+    this.listIndex = clamped
+    return clamped
+  }
+
   /**
    * Leaving the current room (or its reply menu / result screen) for the room
    * list. Rooms and messages stay visible so the user can reply to a room
    * again later; nothing is marked read or hidden here.
    */
   private returnToList(): void {
+    const currentIdx = this.currentRoomId
+      ? this.listRooms().findIndex((r) => r.id === this.currentRoomId)
+      : -1
+    this.listIndex = currentIdx >= 0 ? currentIdx : this.clampListIndex(this.listIndex)
     this.screen = 'list'
     this.scheduleRender()
     this.emitStatus()
@@ -765,7 +870,6 @@ export class GlassesController {
     switch (this.screen) {
       case 'setup':
         return {
-          kind: 'text',
           layoutKey: 'text',
           content:
             '카카오톡 알림 설정이 필요합니다.\n\n' +
@@ -776,21 +880,17 @@ export class GlassesController {
         }
       case 'loading':
         return {
-          kind: 'text',
           layoutKey: 'text',
           content: '카카오톡 알림을 불러오는 중...\n\n태블릿 브리지 앱이 켜져 있는지 확인하세요.',
         }
       case 'error':
         return {
-          kind: 'text',
           layoutKey: 'text',
           content: `${this.lastError ?? '오류가 발생했습니다.'}\n\n두 번 탭: 종료`,
         }
       case 'list': {
-        const visible = this.visibleRooms()
-        if (visible.length === 0) {
+        if (this.listRooms().length === 0) {
           return {
-            kind: 'text',
             layoutKey: 'text',
             content:
               '새 메시지가 없습니다.\n\n' +
@@ -798,15 +898,11 @@ export class GlassesController {
               '· 두 번 탭: 종료',
           }
         }
-        return {
-          kind: 'list',
-          layoutKey: 'rooms',
-          items: visible.slice(0, 20).map(formatRoomItem),
-        }
+        return { layoutKey: 'cursor', content: this.buildListContent() }
       }
       case 'room': {
         if (!room) {
-          return { kind: 'text', layoutKey: 'text', content: '대화방을 찾을 수 없습니다.\n두 번 탭: 목록' }
+          return { layoutKey: 'text', content: '대화방을 찾을 수 없습니다.\n두 번 탭: 목록' }
         }
         if (this.pages.length === 0) {
           this.pages = buildConversationPages(this.unreadRoom(room))
@@ -814,23 +910,16 @@ export class GlassesController {
         const pageText = this.pages[this.pageIndex] ?? this.pages[0] ?? ''
         const header = formatRoomHeader(room, this.pageIndex, this.pages.length)
         const content = `${header}\n${ROOM_PAGE_SEPARATOR}\n${pageText}\n${ROOM_PAGE_SEPARATOR}\n${ROOM_PAGE_FOOTER}`
-        return { kind: 'text', layoutKey: 'text', content }
+        return { layoutKey: 'text', content }
       }
       case 'menu': {
         if (!room) {
-          return { kind: 'text', layoutKey: 'text', content: '대화방을 찾을 수 없습니다.' }
+          return { layoutKey: 'text', content: '대화방을 찾을 수 없습니다.' }
         }
-        this.menuItems = [...QUICK_REPLIES, MENU_VOICE, MENU_BACK]
-        return {
-          kind: 'list',
-          layoutKey: 'menu',
-          title: `답장 보내기 · ${limitChars(room.name, 24)}`,
-          items: this.menuItems,
-        }
+        return { layoutKey: 'cursor', content: this.buildMenuContent(room) }
       }
       case 'recording':
         return {
-          kind: 'text',
           layoutKey: 'text',
           content:
             '음성 답장 녹음 중...\n\n' +
@@ -840,13 +929,11 @@ export class GlassesController {
         }
       case 'stt_wait':
         return {
-          kind: 'text',
           layoutKey: 'text',
           content: '음성 인식 중...\n\n태블릿에서 한국어 받아쓰기를 하고 있습니다.\n잠시만 기다려 주세요.',
         }
       case 'stt_confirm':
         return {
-          kind: 'text',
           layoutKey: 'text',
           content:
             '이렇게 보낼까요?\n\n' +
@@ -854,81 +941,59 @@ export class GlassesController {
             '탭: 전송 · 두 번 탭: 취소',
         }
       case 'sending':
-        return { kind: 'text', layoutKey: 'text', content: this.resultMessage || '전송 중...' }
+        return { layoutKey: 'text', content: this.resultMessage || '전송 중...' }
       case 'result':
         return {
-          kind: 'text',
           layoutKey: 'text',
           content: `${this.resultMessage}\n\n탭: 돌아가기 · 두 번 탭: 목록`,
         }
       default:
-        return { kind: 'text', layoutKey: 'text', content: '...' }
+        return { layoutKey: 'text', content: '...' }
     }
   }
 
+  /** Room list as a ▶ cursor list (cursor layout: `evt` captures, `main` shows). */
+  private buildListContent(): string {
+    const rooms = this.listRooms()
+    const idx = this.clampListIndex(this.listIndex)
+    const total = rooms.length
+    // Keep the cursor row inside a 7-row window centred on it.
+    const maxStart = Math.max(0, total - LIST_ROWS)
+    const start = Math.min(maxStart, Math.max(0, idx - Math.floor(LIST_ROWS / 2)))
+    const header = truncateToWidth(`대화방 ${idx + 1}/${total} · 위아래: 이동 · 탭: 열기`, WRAP_WIDTH)
+    const rows: string[] = []
+    for (let offset = 0; offset < LIST_ROWS; offset += 1) {
+      const room = rooms[start + offset]
+      if (!room) break
+      const prefix = start + offset === idx ? '▶ ' : '  '
+      rows.push(prefix + truncateToWidth(formatRoomItem(room), WRAP_WIDTH - textWidthPx(prefix)))
+    }
+    return `${header}\n${ROOM_PAGE_SEPARATOR}\n${rows.join('\n')}`
+  }
+
+  /** Reply menu as a ▶ cursor list; every row fits one line so nothing scrolls. */
+  private buildMenuContent(room: Room): string {
+    const items = this.currentMenuItems()
+    const idx = Math.min(items.length - 1, Math.max(0, this.menuIndex))
+    this.menuIndex = idx
+    const maxStart = Math.max(0, items.length - MENU_ROWS)
+    const start = Math.min(maxStart, Math.max(0, idx - Math.floor(MENU_ROWS / 2)))
+    const header = truncateToWidth(`답장 보내기 · ${limitChars(room.name, 24)}`, WRAP_WIDTH)
+    const rows: string[] = []
+    for (let offset = 0; offset < MENU_ROWS; offset += 1) {
+      const item = items[start + offset]
+      if (!item) break
+      const prefix = start + offset === idx ? '▶ ' : '  '
+      rows.push(prefix + truncateToWidth(item, WRAP_WIDTH - textWidthPx(prefix)))
+    }
+    return `${header}\n${ROOM_PAGE_SEPARATOR}\n${rows.join('\n')}`
+  }
+
   private buildCreateContainer(spec: PageSpec): CreateStartUpPageContainer {
-    if (spec.kind === 'list') {
-      if (spec.title) {
-        return new CreateStartUpPageContainer({
-          containerTotalNum: 2,
-          textObject: [
-            new TextContainerProperty({
-              xPosition: 0,
-              yPosition: 0,
-              width: 576,
-              height: 56,
-              borderWidth: 0,
-              paddingLength: 4,
-              containerID: 1,
-              containerName: 'menu-title',
-              isEventCapture: 0,
-              zOrderIndex: 1,
-              content: limitChars(spec.title, 28),
-            }),
-          ],
-          listObject: [
-            new ListContainerProperty({
-              xPosition: 0,
-              yPosition: 56,
-              width: 576,
-              height: 232,
-              borderWidth: 0,
-              paddingLength: 4,
-              containerID: 2,
-              containerName: 'menu-list',
-              isEventCapture: 1,
-              zOrderIndex: 2,
-              itemContainer: new ListItemContainerProperty({
-                itemCount: spec.items.length,
-                itemWidth: 576,
-                isItemSelectBorderEn: 1,
-                itemName: spec.items.map((item) => limitChars(item, 64)),
-              }),
-            }),
-          ],
-        })
-      }
+    if (spec.layoutKey === 'cursor') {
       return new CreateStartUpPageContainer({
-        containerTotalNum: 1,
-        listObject: [
-          new ListContainerProperty({
-            xPosition: 0,
-            yPosition: 0,
-            width: 576,
-            height: 288,
-            borderWidth: 0,
-            paddingLength: 4,
-            containerID: 1,
-            containerName: 'rooms',
-            isEventCapture: 1,
-            itemContainer: new ListItemContainerProperty({
-              itemCount: spec.items.length,
-              itemWidth: 576,
-              isItemSelectBorderEn: 1,
-              itemName: spec.items.map((item) => limitChars(item, 64)),
-            }),
-          }),
-        ],
+        containerTotalNum: 2,
+        textObject: [this.captureContainer(), this.cursorMainContainer(spec.content)],
       })
     }
     return new CreateStartUpPageContainer({
@@ -938,68 +1003,10 @@ export class GlassesController {
   }
 
   private buildRebuildContainer(spec: PageSpec): RebuildPageContainer {
-    if (spec.kind === 'list') {
-      if (spec.title) {
-        return new RebuildPageContainer({
-          containerTotalNum: 2,
-          textObject: [
-            new TextContainerProperty({
-              xPosition: 0,
-              yPosition: 0,
-              width: 576,
-              height: 56,
-              borderWidth: 0,
-              paddingLength: 4,
-              containerID: 1,
-              containerName: 'menu-title',
-              isEventCapture: 0,
-              zOrderIndex: 1,
-              content: limitChars(spec.title, 28),
-            }),
-          ],
-          listObject: [
-            new ListContainerProperty({
-              xPosition: 0,
-              yPosition: 56,
-              width: 576,
-              height: 232,
-              borderWidth: 0,
-              paddingLength: 4,
-              containerID: 2,
-              containerName: 'menu-list',
-              isEventCapture: 1,
-              zOrderIndex: 2,
-              itemContainer: new ListItemContainerProperty({
-                itemCount: spec.items.length,
-                itemWidth: 576,
-                isItemSelectBorderEn: 1,
-                itemName: spec.items.map((item) => limitChars(item, 64)),
-              }),
-            }),
-          ],
-        })
-      }
+    if (spec.layoutKey === 'cursor') {
       return new RebuildPageContainer({
-        containerTotalNum: 1,
-        listObject: [
-          new ListContainerProperty({
-            xPosition: 0,
-            yPosition: 0,
-            width: 576,
-            height: 288,
-            borderWidth: 0,
-            paddingLength: 4,
-            containerID: 1,
-            containerName: 'rooms',
-            isEventCapture: 1,
-            itemContainer: new ListItemContainerProperty({
-              itemCount: spec.items.length,
-              itemWidth: 576,
-              isItemSelectBorderEn: 1,
-              itemName: spec.items.map((item) => limitChars(item, 64)),
-            }),
-          }),
-        ],
+        containerTotalNum: 2,
+        textObject: [this.captureContainer(), this.cursorMainContainer(spec.content)],
       })
     }
     return new RebuildPageContainer({
@@ -1008,6 +1015,45 @@ export class GlassesController {
     })
   }
 
+  /**
+   * Transparent full-screen input surface for the cursor layout: it is the only
+   * isEventCapture container and holds just a space, so the firmware never
+   * scrolls or bounces the visible content on a swipe.
+   */
+  private captureContainer(): TextContainerProperty {
+    return new TextContainerProperty({
+      xPosition: 0,
+      yPosition: 0,
+      width: 576,
+      height: 288,
+      borderWidth: 0,
+      paddingLength: 0,
+      containerID: CAPTURE_CONTAINER_ID,
+      containerName: CAPTURE_CONTAINER_NAME,
+      isEventCapture: 1,
+      zOrderIndex: 1,
+      content: ' ',
+    })
+  }
+
+  /** Visible, non-capturing text container of the cursor layout. */
+  private cursorMainContainer(content: string): TextContainerProperty {
+    return new TextContainerProperty({
+      xPosition: 0,
+      yPosition: 0,
+      width: 576,
+      height: 288,
+      borderWidth: 0,
+      paddingLength: 4,
+      containerID: MAIN_CONTAINER_ID,
+      containerName: MAIN_CONTAINER_NAME,
+      isEventCapture: 0,
+      zOrderIndex: 2,
+      content: content.slice(0, MAX_REBUILD_TEXT_CHARS),
+    })
+  }
+
+  /** Single capturing container for the `text` layout (native scroll for long rooms). */
   private mainTextContainer(content: string): TextContainerProperty {
     return new TextContainerProperty({
       xPosition: 0,
@@ -1016,18 +1062,18 @@ export class GlassesController {
       height: 288,
       borderWidth: 0,
       paddingLength: 4,
-      containerID: 1,
-      containerName: 'main',
+      containerID: TEXT_MAIN_CONTAINER_ID,
+      containerName: MAIN_CONTAINER_NAME,
       isEventCapture: 1,
       content: content.slice(0, MAX_REBUILD_TEXT_CHARS),
     })
   }
 
-  private upgradeMainText(content: string): Promise<boolean> {
+  private upgradeMainText(content: string, layoutKey: LayoutKey): Promise<boolean> {
     return this.bridge.textContainerUpgrade(
       new TextContainerUpgrade({
-        containerID: 1,
-        containerName: 'main',
+        containerID: layoutKey === 'cursor' ? MAIN_CONTAINER_ID : TEXT_MAIN_CONTAINER_ID,
+        containerName: MAIN_CONTAINER_NAME,
         content: content.slice(0, MAX_UPGRADE_TEXT_CHARS),
         contentOffset: 0,
         contentLength: 0,
@@ -1072,31 +1118,39 @@ export class GlassesController {
     const spec = this.computePageSpec()
     await this.serialize(async () => {
       if (!this.pageCreated) {
-        await this.bridge.createStartUpPageContainer(this.buildCreateContainer(spec))
+        const result = await this.bridge.createStartUpPageContainer(this.buildCreateContainer(spec))
+        if (result !== StartUpPageCreateResult.success) {
+          // Leave pageCreated false so the next render tries creating it again.
+          console.error('[kakao] createStartUpPageContainer failed', result)
+          return
+        }
         this.pageCreated = true
         this.lastLayoutKey = spec.layoutKey
-        return
-      }
-      if (spec.kind === 'list') {
-        await this.bridge.rebuildPageContainer(this.buildRebuildContainer(spec))
-        this.lastLayoutKey = spec.layoutKey
-        return
-      }
-      if (this.lastLayoutKey !== spec.layoutKey) {
-        // rebuildPageContainer accepts at most 1,000 chars per TextContainer, so
-        // long conversations are finished in place with a 2,000-char upgrade.
-        await this.bridge.rebuildPageContainer(this.buildRebuildContainer(spec))
-        this.lastLayoutKey = spec.layoutKey
+        this.lastRenderedContent = spec.content
+        // createStartUpPageContainer accepts at most 1,000 chars per container,
+        // so a long conversation is finished in place with a 2,000-char upgrade.
         if (spec.content.length > MAX_REBUILD_TEXT_CHARS) {
-          await this.upgradeMainText(spec.content)
+          await this.upgradeMainText(spec.content, spec.layoutKey)
         }
         return
       }
-      await this.upgradeMainText(spec.content)
+      if (this.lastLayoutKey !== spec.layoutKey) {
+        await this.bridge.rebuildPageContainer(this.buildRebuildContainer(spec))
+        this.lastLayoutKey = spec.layoutKey
+        this.lastRenderedContent = spec.content
+        if (spec.content.length > MAX_REBUILD_TEXT_CHARS) {
+          await this.upgradeMainText(spec.content, spec.layoutKey)
+        }
+        return
+      }
+      // Sending the very same text again only makes the firmware redraw (and
+      // snap any native scroll position back), so no-op renders are skipped.
+      if (spec.content === this.lastRenderedContent) return
+      const ok = await this.upgradeMainText(spec.content, spec.layoutKey)
+      if (ok) this.lastRenderedContent = spec.content
     })
   }
 }
-
 /** Helper used by the phone settings screen to format the last poll time. */
 export function formatLastPoll(ms: number | null): string {
   return formatTimeSeconds(ms) || '아직 없음'
