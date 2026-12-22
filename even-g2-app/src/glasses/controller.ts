@@ -172,7 +172,10 @@ export class GlassesController {
       loadClearedUpTo(this.store).catch(() => ({})),
     ])
     this.cursor = saved.cursor
-    this.stateVersion = saved.stateVersion
+    // Rooms live only in memory, so after a restart the list is empty even when
+    // the saved stateVersion matches the server's. Always start at 0 so the first
+    // poll returns the current state blob instead of leaving the screen on 'loading'.
+    this.stateVersion = 0
     this.epoch = saved.epoch || null
     this.clearedUpTo = cleared
 

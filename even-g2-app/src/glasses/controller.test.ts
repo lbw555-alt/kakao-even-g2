@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createRequire } from 'node:module'
 import type { EvenAppBridge } from '@evenrealities/even_hub_sdk'
 import { GlassesController } from './controller'
@@ -474,6 +474,67 @@ describe('GlassesController end-to-end with the real relay server', () => {
     await waitFor(() => bridge2.content.includes('새 메시지'), 2000, 'new message visible')
     expect(bridge2.content).not.toContain('읽을 메시지')
     expect(bridge2.content).not.toContain('첫 메시지')
+  })
+
+  it('polls with stateVersion 0 after a restart so the room list loads even when the saved stateVersion matches the server', async () => {
+    const server = await startRelay()
+    cleanups.push(() => server.close())
+
+    const now = new Date(2026, 11, 22, 9, 0).getTime()
+    const stateBlob = await encryptText(
+      JSON.stringify({
+        v: 1,
+        updatedAt: now,
+        rooms: [
+          {
+            id: '가족방',
+            name: '가족방',
+            memberCount: 4,
+            unread: 1,
+            updatedAt: now,
+            canReply: true,
+            messages: [{ sender: '송민경', text: '아침 먹었어?', time: now }],
+          },
+        ],
+      }),
+      CONTENT_PASS,
+    )
+    const posted = await api(server.base, 'POST', '/kakao/state', { blob: stateBlob })
+    expect(posted.status).toBe(200)
+    expect(posted.json.version).toBe(1)
+
+    // A previous session persisted the same server epoch and the current stateVersion (1),
+    // but rooms only live in memory, so a fresh controller starts with an empty list.
+    const seedPoll = await api(server.base, 'GET', '/kakao/poll?role=glasses&wait=0&cursor=0&stateVersion=0')
+    expect(seedPoll.json.state.version).toBe(1)
+
+    const bridge = new FakeBridge()
+    const store = makeMemoryStore()
+    store.data.kakaoEpoch = seedPoll.json.epoch
+    store.data.kakaoStateVersion = '1'
+    store.data.kakaoCursor = '0'
+
+    const realFetch = globalThis.fetch
+    const pollStateVersions: string[] = []
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((input: any, init?: any) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('/kakao/poll')) pollStateVersions.push(new URL(url).searchParams.get('stateVersion') ?? '')
+      return realFetch(input, init)
+    })
+    cleanups.push(() => fetchSpy.mockRestore())
+
+    const controller = new GlassesController({
+      bridge: bridge as unknown as EvenAppBridge,
+      store,
+      settings: { serverUrl: server.base, accessKey: ACCESS_KEY, contentPass: CONTENT_PASS },
+    })
+    cleanups.push(() => controller.stop())
+    await controller.start()
+
+    await waitFor(() => bridge.listItems.length === 1, 4000, 'room list after restart')
+    expect(bridge.listItems[0]).toContain('가족방')
+    expect(controller.getStatus().screen).toBe('list')
+    expect(pollStateVersions[0]).toBe('0')
   })
 
   it('shows the setup message when settings are incomplete', async () => {
