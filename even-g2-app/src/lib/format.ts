@@ -104,7 +104,8 @@ export function formatRoomItem(room: Room): string {
   const member = room.memberCount ? ` (${room.memberCount}명)` : ''
   const unread = room.unread && room.unread > 0 ? ` · ${room.unread}` : ''
   const time = room.updatedAt ? ` · ${formatTime(room.updatedAt)}` : ''
-  return limitChars(replaceEmojis(`${room.name}${member}${unread}${time}`), 64)
+  const name = replaceEmojis(sanitizeDisplayText(room.name ?? ''))
+  return limitChars(`${name}${member}${unread}${time}`, 64)
 }
 
 export function sortRooms(rooms: Room[]): Room[] {
@@ -117,25 +118,50 @@ export function sortRooms(rooms: Room[]): Room[] {
 export function formatRoomHeader(room: Room, page: number, pageCount: number): string {
   const member = room.memberCount ? ` (${room.memberCount}명)` : ''
   const pageLabel = pageCount > 1 ? ` · ${page + 1}/${pageCount}` : ''
-  return limitChars(replaceEmojis(`${room.name}${member}${pageLabel}`), 60)
+  const name = replaceEmojis(sanitizeDisplayText(room.name ?? ''))
+  return limitChars(`${name}${member}${pageLabel}`, 60)
 }
 
-// G2 TextContainer limits (Even Hub SDK 0.0.16):
-//   - createStartUpPageContainer / rebuildPageContainer: max 1000 chars
-//   - textContainerUpgrade: max 2000 chars
-// The glasses controller wraps the page text with the room header (max 60),
-// two separators (16 each) and the footer (28), plus 4 newlines = 124 chars.
-// Keeping the conversation body at 1,870 chars leaves the whole content at
-// 1,994 chars or less, safely inside the 2,000-char TextContainer upgrade cap.
-export const MAX_CONVERSATION_CHARS = 1870
+// C0 control characters (tab and newlines are handled by the caller) and DEL.
+const CONTROL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g
+
+/**
+ * Drop C0 control characters and lone UTF-16 surrogates so the G2 firmware
+ * never receives invalid text. Valid surrogate pairs (emoji) pass through.
+ */
+export function sanitizeDisplayText(value: string): string {
+  let out = ''
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += value[i] + value[i + 1]
+        i += 1
+      }
+      // A high surrogate without its low pair is dropped.
+      continue
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) continue // lone low surrogate
+    out += value[i]
+  }
+  return out.replace(CONTROL_CHARS_RE, '')
+}
+
+// G2 screen geometry: 10 lines fit (568×280 px, 27 px/line). The conversation
+// screen spends 1 line on the header, 1 on each separator and 1 on the footer,
+// leaving 6 lines for the conversation body.
+export const CONVERSATION_BODY_LINES = 6
+/** Safety cap on total pages; older pages past this are folded into a note. */
+export const MAX_CONVERSATION_PAGES = 40
 export const OLDER_MESSAGES_NOTE = '… 이전 메시지 더 있음'
 
 /** One compact line per message: `[HH:mm] 보낸사람: 내용`. */
 export function formatMessageLine(message: Message): string {
   const time = message.time ? formatTime(message.time) : ''
-  const sender = replaceEmojis((message.sender ?? '').trim())
-  const text = replaceEmojis(message.text ?? '')
-    .split(/\r?\n/)
+  const sender = replaceEmojis(sanitizeDisplayText((message.sender ?? '').trim()))
+  const text = replaceEmojis(sanitizeDisplayText(message.text ?? '').replace(/\t/g, ' '))
+    .split(/\r\n|\r|\n/)
     .map((line) => line.trim())
     .filter((line) => line.length > 0)
     .join(' ')
@@ -144,16 +170,38 @@ export function formatMessageLine(message: Message): string {
   return prefix ? `${prefix}: ${body}` : body
 }
 
-function lineLength(value: string): number {
-  return Array.from(value).length
+/**
+ * Hard-wrap one line to the G2 text width (560 px). Iterates by code point
+ * (`for...of`) so a surrogate pair is never split across two lines.
+ */
+export function wrapTextToLines(value: string, maxPx: number = WRAP_WIDTH): string[] {
+  const lines: string[] = []
+  let current = ''
+  let width = 0
+  for (const ch of value) {
+    const cw = charWidthPx(ch)
+    if (width + cw > maxPx && current.length > 0) {
+      lines.push(current.replace(/\s+$/, ''))
+      current = ''
+      width = 0
+      if (ch === ' ') continue
+    }
+    current += ch
+    width += cw
+  }
+  if (current.length > 0 || lines.length === 0) lines.push(current.replace(/\s+$/, ''))
+  return lines
 }
 
 /**
- * Returns the whole conversation as a single page (no `1/3, 2/3` pagination).
- * Lines are compact (`[HH:mm] sender: text`) and newest-first, so the top of the
- * TextContainer shows the latest message and the firmware scrolls to older ones.
- * Messages beyond the G2 TextContainer safety cap are dropped from the bottom
- * and marked with a short note.
+ * Paginate a room into G2 screens: each page holds at most 6 wrapped display
+ * lines (with the header/separators/footer the controller reaches exactly 10
+ * lines). Pages are newest-first and lines inside a page are newest at the top,
+ * so page 0 shows the latest messages and SCROLL_BOTTOM (+1) turns to older
+ * pages. A message longer than one page continues on the next page instead of
+ * being cut. Every page stays far under the 1,000-character container limit
+ * (6 lines × at most ~140 narrow chars), so nothing is truncated mid-page and
+ * surrogate pairs are never split.
  */
 export function buildConversationPages(room: Room): string[] {
   const messages = (room.messages ?? [])
@@ -162,32 +210,25 @@ export function buildConversationPages(room: Room): string[] {
     .map((entry) => entry.message)
   if (messages.length === 0) return ['아직 표시할 메시지가 없습니다.']
 
-  const noteLength = lineLength(OLDER_MESSAGES_NOTE)
-  const lines: string[] = []
-  let chars = 0
-  let hiddenCount = 0
-
+  const displayLines: string[] = []
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const line = formatMessageLine(messages[i])
-    const sepLength = lines.length > 0 ? 1 : 0
-    // Reserve room for the "older messages" note when older messages remain.
-    const noteReserve = i > 0 ? 1 + noteLength : 0
-    if (chars + sepLength + lineLength(line) + noteReserve > MAX_CONVERSATION_CHARS) {
-      hiddenCount = i + 1
-      break
-    }
-    lines.push(line)
-    chars += sepLength + lineLength(line)
+    if (!line) continue
+    displayLines.push(...wrapTextToLines(line, WRAP_WIDTH))
   }
+  if (displayLines.length === 0) return ['아직 표시할 메시지가 없습니다.']
 
-  if (lines.length === 0) {
-    // Even the newest message alone is longer than the cap: truncate it.
-    const newest = formatMessageLine(messages[messages.length - 1])
-    const budget = messages.length > 1 ? MAX_CONVERSATION_CHARS - (1 + noteLength) : MAX_CONVERSATION_CHARS
-    lines.push(limitChars(newest, budget))
-    hiddenCount = messages.length - 1
+  const maxLines = MAX_CONVERSATION_PAGES * CONVERSATION_BODY_LINES
+  const truncated = displayLines.length > maxLines
+  // Reserve the last slot of the last page for the "older messages" note.
+  const kept = truncated ? displayLines.slice(0, maxLines - 1) : displayLines
+
+  const pages: string[] = []
+  for (let start = 0; start < kept.length; start += CONVERSATION_BODY_LINES) {
+    pages.push(kept.slice(start, start + CONVERSATION_BODY_LINES).join('\n'))
   }
-
-  if (hiddenCount > 0) lines.push(OLDER_MESSAGES_NOTE)
-  return [lines.join('\n')]
+  if (truncated && pages.length > 0) {
+    pages[pages.length - 1] = `${pages[pages.length - 1]}\n${OLDER_MESSAGES_NOTE}`
+  }
+  return pages
 }

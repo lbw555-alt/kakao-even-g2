@@ -3,7 +3,6 @@ import {
   CreateStartUpPageContainer,
   EventSourceType,
   OsEventTypeList,
-  RebuildPageContainer,
   StartUpPageCreateResult,
   TextContainerProperty,
   TextContainerUpgrade,
@@ -21,6 +20,7 @@ import {
   sortRooms,
   textWidthPx,
   truncateToWidth,
+  wrapTextToLines,
   WRAP_WIDTH,
 } from '../lib/format'
 import {
@@ -51,19 +51,15 @@ type Screen =
   | 'error'
 
 /**
- * `text`   — one full-screen visible TextContainer (`main`, isEventCapture 1):
- *            the firmware scrolls long conversation pages natively.
- * `cursor` — two full-screen TextContainers: a transparent capture layer
- *            (`evt`, content ' ', isEventCapture 1) that receives every
- *            tap/swipe, and the visible `main` (isEventCapture 0) written with
- *            textContainerUpgrade. Used for the room list and reply menu so a
- *            swipe is always a clean SCROLL event (no listEvent dependency, no
- *            scroll-bounce) and a single tap (CLICK_EVENT) opens the item
- *            under the ▶ cursor.
+ * Every screen uses the same fixed two-container layout (as in the G2 call
+ * assistant): a transparent capture layer `evt` (containerID 1, isEventCapture
+ * 1, content ' ') that receives every tap/swipe, and the visible `main`
+ * (containerID 2, isEventCapture 0, zOrderIndex 2) written in place with
+ * textContainerUpgrade. createStartUpPageContainer runs once and the container
+ * structure is never rebuilt, so changing screens (list ↔ room ↔ menu) can
+ * never stall on rebuildPageContainer. Because `evt` holds only a space, the
+ * firmware never scrolls it and every swipe arrives as a clean SCROLL event.
  */
-type LayoutKey = 'text' | 'cursor'
-
-type PageSpec = { layoutKey: LayoutKey; content: string }
 
 export interface ControllerStatusSnapshot {
   screen: Screen
@@ -90,14 +86,12 @@ const ROOM_PAGE_SEPARATOR = '────────────────'
 const MAX_REBUILD_TEXT_CHARS = 1000
 const MAX_UPGRADE_TEXT_CHARS = 2000
 
-// Cursor layout containers. `evt` is the only input-capturing container and
+// Fixed two-container layout: `evt` is the only input-capturing container and
 // holds nothing but a space, so the firmware never scrolls or bounces it.
 const CAPTURE_CONTAINER_ID = 1
 const CAPTURE_CONTAINER_NAME = 'evt'
 const MAIN_CONTAINER_ID = 2
 const MAIN_CONTAINER_NAME = 'main'
-// `text` layout keeps the single capturing container as id 1 named `main`.
-const TEXT_MAIN_CONTAINER_ID = 1
 
 // G2 fits 10 lines (568×280 px, 27 px/line): header + separator + rows.
 const LIST_ROWS = 7
@@ -128,6 +122,35 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
     }
     signal.addEventListener('abort', onAbort, { once: true })
   })
+}
+
+/** Slice by UTF-16 length without cutting a surrogate pair in half. */
+function safeSlice(value: string, max: number): string {
+  if (value.length <= max) return value
+  let end = max
+  const code = value.charCodeAt(end - 1)
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1
+  return value.slice(0, end)
+}
+
+/**
+ * Fit any screen text to the G2 TextContainer: wrap every line to the 560 px
+ * text width and keep at most 10 display lines (the screen is 10 lines tall),
+ * marking the last kept line with '…' when anything had to be dropped.
+ */
+function fitScreenLines(content: string, maxLines = 10): string {
+  const lines: string[] = []
+  for (const raw of content.split('\n')) {
+    if (raw.length === 0) {
+      lines.push('')
+      continue
+    }
+    lines.push(...wrapTextToLines(raw, WRAP_WIDTH))
+  }
+  if (lines.length <= maxLines) return lines.join('\n')
+  const kept = lines.slice(0, maxLines)
+  kept[maxLines - 1] = truncateToWidth(`${kept[maxLines - 1]}…`, WRAP_WIDTH)
+  return kept.join('\n')
 }
 
 export class GlassesController {
@@ -166,7 +189,6 @@ export class GlassesController {
   private lastPollAt: number | null = null
 
   private pageCreated = false
-  private lastLayoutKey: LayoutKey | null = null
   private lastRenderedContent: string | null = null
   private renderTimer: ReturnType<typeof setTimeout> | null = null
   private renderQueued = false
@@ -495,11 +517,11 @@ export class GlassesController {
       return
     }
     if (textType === OsEventTypeList.SCROLL_TOP_EVENT) {
-      this.handleScroll(1) // swipe up -> older page
+      this.handleScroll(-1) // SCROLL_TOP: cursor/page up (previous, newer page)
       return
     }
     if (textType === OsEventTypeList.SCROLL_BOTTOM_EVENT) {
-      this.handleScroll(-1) // swipe down -> newer page
+      this.handleScroll(1) // SCROLL_BOTTOM: cursor/page down (next, older page)
       return
     }
     if (sysType === OsEventTypeList.CLICK_EVENT || textType === OsEventTypeList.CLICK_EVENT) {
@@ -666,8 +688,9 @@ export class GlassesController {
       this.scheduleRender()
       return
     }
-    // A room is a single natively scrollable TextContainer page: the firmware
-    // scrolls the text itself and there are no previous/next pages to switch to.
+    // Room: one page per G2 screen (6 body lines). Page 0 is the newest, so
+    // delta -1 (SCROLL_TOP) goes to the previous/newer page and +1
+    // (SCROLL_BOTTOM) to the next/older page.
     if (this.screen !== 'room' || this.pages.length <= 1) return
     const next = Math.min(this.pages.length - 1, Math.max(0, this.pageIndex + delta))
     if (next === this.pageIndex) return
@@ -871,90 +894,67 @@ export class GlassesController {
 
   // ------------------------------------------------------------------ rendering
 
-  private computePageSpec(): PageSpec {
+  private computePageSpec(): string {
     const room = this.getCurrentRoom()
     switch (this.screen) {
       case 'setup':
-        return {
-          layoutKey: 'text',
-          content:
-            '카카오톡 알림 설정이 필요합니다.\n\n' +
-            '휴대폰의 Even 앱에서 이 앱 화면을 열어\n' +
-            '서버 주소 · 서버 비밀번호 · 내용 암호를\n' +
-            '입력하고 저장하세요.\n\n' +
-            '저장하면 잠시 후 자동으로 연결됩니다.',
-        }
+        return (
+          '카카오톡 알림 설정이 필요합니다.\n\n' +
+          '휴대폰의 Even 앱에서 이 앱 화면을 열어\n' +
+          '서버 주소 · 서버 비밀번호 · 내용 암호를\n' +
+          '입력하고 저장하세요.\n\n' +
+          '저장하면 잠시 후 자동으로 연결됩니다.'
+        )
       case 'loading':
-        return {
-          layoutKey: 'text',
-          content: '카카오톡 알림을 불러오는 중...\n\n태블릿 브리지 앱이 켜져 있는지 확인하세요.',
-        }
+        return '카카오톡 알림을 불러오는 중...\n\n태블릿 브리지 앱이 켜져 있는지 확인하세요.'
       case 'error':
-        return {
-          layoutKey: 'text',
-          content: `${this.lastError ?? '오류가 발생했습니다.'}\n\n두 번 탭: 종료`,
-        }
+        return `${this.lastError ?? '오류가 발생했습니다.'}\n\n두 번 탭: 종료`
       case 'list': {
         if (this.listRooms().length === 0) {
-          return {
-            layoutKey: 'text',
-            content:
-              '새 메시지가 없습니다.\n\n' +
-              `태블릿 연결: ${this.bridgeOnline ? '켜짐' : '꺼져 있음'}\n\n` +
-              '· 두 번 탭: 종료',
-          }
+          return (
+            '새 메시지가 없습니다.\n\n' +
+            `태블릿 연결: ${this.bridgeOnline ? '켜짐' : '꺼져 있음'}\n\n` +
+            '· 두 번 탭: 종료'
+          )
         }
-        return { layoutKey: 'cursor', content: this.buildListContent() }
+        return this.buildListContent()
       }
       case 'room': {
-        if (!room) {
-          return { layoutKey: 'text', content: '대화방을 찾을 수 없습니다.\n두 번 탭: 목록' }
-        }
+        if (!room) return '대화방을 찾을 수 없습니다.\n두 번 탭: 목록'
         if (this.pages.length === 0) {
           this.pages = buildConversationPages(this.unreadRoom(room))
         }
+        if (this.pageIndex >= this.pages.length) this.pageIndex = Math.max(0, this.pages.length - 1)
         const pageText = this.pages[this.pageIndex] ?? this.pages[0] ?? ''
-        const header = formatRoomHeader(room, this.pageIndex, this.pages.length)
-        const content = `${header}\n${ROOM_PAGE_SEPARATOR}\n${pageText}\n${ROOM_PAGE_SEPARATOR}\n${ROOM_PAGE_FOOTER}`
-        return { layoutKey: 'text', content }
+        const header = truncateToWidth(formatRoomHeader(room, this.pageIndex, this.pages.length), WRAP_WIDTH)
+        const footer = truncateToWidth(ROOM_PAGE_FOOTER, WRAP_WIDTH)
+        return `${header}\n${ROOM_PAGE_SEPARATOR}\n${pageText}\n${ROOM_PAGE_SEPARATOR}\n${footer}`
       }
       case 'menu': {
-        if (!room) {
-          return { layoutKey: 'text', content: '대화방을 찾을 수 없습니다.' }
-        }
-        return { layoutKey: 'cursor', content: this.buildMenuContent(room) }
+        if (!room) return '대화방을 찾을 수 없습니다.'
+        return this.buildMenuContent(room)
       }
       case 'recording':
-        return {
-          layoutKey: 'text',
-          content:
-            '음성 답장 녹음 중...\n\n' +
-            '링을 누른 채로 말하세요.\n' +
-            '손을 떼면 받아쓰기를 시작합니다.\n\n' +
-            '(최대 60초 · 두 번 탭: 취소)',
-        }
+        return (
+          '음성 답장 녹음 중...\n\n' +
+          '링을 누른 채로 말하세요.\n' +
+          '손을 떼면 받아쓰기를 시작합니다.\n\n' +
+          '(최대 60초 · 두 번 탭: 취소)'
+        )
       case 'stt_wait':
-        return {
-          layoutKey: 'text',
-          content: '음성 인식 중...\n\n태블릿에서 한국어 받아쓰기를 하고 있습니다.\n잠시만 기다려 주세요.',
-        }
+        return '음성 인식 중...\n\n태블릿에서 한국어 받아쓰기를 하고 있습니다.\n잠시만 기다려 주세요.'
       case 'stt_confirm':
-        return {
-          layoutKey: 'text',
-          content:
-            '이렇게 보낼까요?\n\n' +
-            `「${limitChars(this.sttText, 220)}」\n\n` +
-            '탭: 전송 · 두 번 탭: 취소',
-        }
+        return (
+          '이렇게 보낼까요?\n\n' +
+          `「${limitChars(this.sttText, 220)}」\n\n` +
+          '탭: 전송 · 두 번 탭: 취소'
+        )
       case 'sending':
-        return { layoutKey: 'text', content: this.resultMessage || '전송 중...' }
+        return this.resultMessage || '전송 중...'
       case 'result':
-        return {
-          layoutKey: 'text',
-          content: `${this.resultMessage}\n\n탭: 돌아가기 · 두 번 탭: 목록`,
-        }
+        return `${this.resultMessage}\n\n탭: 돌아가기 · 두 번 탭: 목록`
       default:
-        return { layoutKey: 'text', content: '...' }
+        return '...'
     }
   }
 
@@ -995,37 +995,19 @@ export class GlassesController {
     return `${header}\n${ROOM_PAGE_SEPARATOR}\n${rows.join('\n')}`
   }
 
-  private buildCreateContainer(spec: PageSpec): CreateStartUpPageContainer {
-    if (spec.layoutKey === 'cursor') {
-      return new CreateStartUpPageContainer({
-        containerTotalNum: 2,
-        textObject: [this.captureContainer(), this.cursorMainContainer(spec.content)],
-      })
-    }
-    return new CreateStartUpPageContainer({
-      containerTotalNum: 1,
-      textObject: [this.mainTextContainer(spec.content)],
-    })
-  }
-
-  private buildRebuildContainer(spec: PageSpec): RebuildPageContainer {
-    if (spec.layoutKey === 'cursor') {
-      return new RebuildPageContainer({
-        containerTotalNum: 2,
-        textObject: [this.captureContainer(), this.cursorMainContainer(spec.content)],
-      })
-    }
-    return new RebuildPageContainer({
-      containerTotalNum: 1,
-      textObject: [this.mainTextContainer(spec.content)],
-    })
-  }
-
   /**
-   * Transparent full-screen input surface for the cursor layout: it is the only
-   * isEventCapture container and holds just a space, so the firmware never
-   * scrolls or bounces the visible content on a swipe.
+   * The single fixed startup layout: transparent `evt` capture layer
+   * (containerID 1, isEventCapture 1, zOrderIndex 1, content ' ') + visible
+   * `main` (containerID 2, isEventCapture 0, zOrderIndex 2). Created once and
+   * never rebuilt; every later screen is a textContainerUpgrade of `main`.
    */
+  private buildCreateContainer(content: string): CreateStartUpPageContainer {
+    return new CreateStartUpPageContainer({
+      containerTotalNum: 2,
+      textObject: [this.captureContainer(), this.mainContainer(content)],
+    })
+  }
+
   private captureContainer(): TextContainerProperty {
     return new TextContainerProperty({
       xPosition: 0,
@@ -1042,8 +1024,7 @@ export class GlassesController {
     })
   }
 
-  /** Visible, non-capturing text container of the cursor layout. */
-  private cursorMainContainer(content: string): TextContainerProperty {
+  private mainContainer(content: string): TextContainerProperty {
     return new TextContainerProperty({
       xPosition: 0,
       yPosition: 0,
@@ -1055,32 +1036,16 @@ export class GlassesController {
       containerName: MAIN_CONTAINER_NAME,
       isEventCapture: 0,
       zOrderIndex: 2,
-      content: content.slice(0, MAX_REBUILD_TEXT_CHARS),
+      content: safeSlice(content, MAX_REBUILD_TEXT_CHARS),
     })
   }
 
-  /** Single capturing container for the `text` layout (native scroll for long rooms). */
-  private mainTextContainer(content: string): TextContainerProperty {
-    return new TextContainerProperty({
-      xPosition: 0,
-      yPosition: 0,
-      width: 576,
-      height: 288,
-      borderWidth: 0,
-      paddingLength: 4,
-      containerID: TEXT_MAIN_CONTAINER_ID,
-      containerName: MAIN_CONTAINER_NAME,
-      isEventCapture: 1,
-      content: content.slice(0, MAX_REBUILD_TEXT_CHARS),
-    })
-  }
-
-  private upgradeMainText(content: string, layoutKey: LayoutKey): Promise<boolean> {
+  private upgradeMainText(content: string): Promise<boolean> {
     return this.bridge.textContainerUpgrade(
       new TextContainerUpgrade({
-        containerID: layoutKey === 'cursor' ? MAIN_CONTAINER_ID : TEXT_MAIN_CONTAINER_ID,
+        containerID: MAIN_CONTAINER_ID,
         containerName: MAIN_CONTAINER_NAME,
-        content: content.slice(0, MAX_UPGRADE_TEXT_CHARS),
+        content: safeSlice(content, MAX_UPGRADE_TEXT_CHARS),
         contentOffset: 0,
         contentLength: 0,
       }),
@@ -1121,39 +1086,29 @@ export class GlassesController {
   }
 
   private async renderOnce(): Promise<void> {
-    const spec = this.computePageSpec()
+    const content = fitScreenLines(this.computePageSpec())
     await this.serialize(async () => {
       if (!this.pageCreated) {
-        const result = await this.bridge.createStartUpPageContainer(this.buildCreateContainer(spec))
+        const result = await this.bridge.createStartUpPageContainer(this.buildCreateContainer(content))
         if (result !== StartUpPageCreateResult.success) {
           // Leave pageCreated false so the next render tries creating it again.
           console.error('[kakao] createStartUpPageContainer failed', result)
           return
         }
         this.pageCreated = true
-        this.lastLayoutKey = spec.layoutKey
-        this.lastRenderedContent = spec.content
-        // createStartUpPageContainer accepts at most 1,000 chars per container,
-        // so a long conversation is finished in place with a 2,000-char upgrade.
-        if (spec.content.length > MAX_REBUILD_TEXT_CHARS) {
-          await this.upgradeMainText(spec.content, spec.layoutKey)
+        this.lastRenderedContent = content
+        // createStartUpPageContainer accepts at most 1,000 chars per container.
+        // Built pages stay below that; finish in place if one ever runs longer.
+        if (content.length > MAX_REBUILD_TEXT_CHARS) {
+          await this.upgradeMainText(content)
         }
         return
       }
-      if (this.lastLayoutKey !== spec.layoutKey) {
-        await this.bridge.rebuildPageContainer(this.buildRebuildContainer(spec))
-        this.lastLayoutKey = spec.layoutKey
-        this.lastRenderedContent = spec.content
-        if (spec.content.length > MAX_REBUILD_TEXT_CHARS) {
-          await this.upgradeMainText(spec.content, spec.layoutKey)
-        }
-        return
-      }
-      // Sending the very same text again only makes the firmware redraw (and
-      // snap any native scroll position back), so no-op renders are skipped.
-      if (spec.content === this.lastRenderedContent) return
-      const ok = await this.upgradeMainText(spec.content, spec.layoutKey)
-      if (ok) this.lastRenderedContent = spec.content
+      // Sending the very same text again only makes the firmware redraw, so
+      // no-op renders are skipped.
+      if (content === this.lastRenderedContent) return
+      const ok = await this.upgradeMainText(content)
+      if (ok) this.lastRenderedContent = content
     })
   }
 }

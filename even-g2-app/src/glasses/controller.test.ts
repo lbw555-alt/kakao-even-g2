@@ -16,6 +16,7 @@ const CONTENT_PASS = 'content-pass-1234'
 class FakeBridge {
   page: any = null
   updates: any[] = []
+  rebuildCalls = 0
   shutdownCalls: number[] = []
   audioControlCalls: Array<{ isOpen: boolean; source?: unknown }> = []
   storage: Record<string, string> = {}
@@ -43,6 +44,7 @@ class FakeBridge {
   }
 
   async rebuildPageContainer(container: any): Promise<boolean> {
+    this.rebuildCalls += 1
     this.page = container
     return true
   }
@@ -85,10 +87,10 @@ class FakeBridge {
   }
 }
 
-/** Swipe up: scroll event 1 (SCROLL_TOP_EVENT) moves the ▶ cursor down one row. */
-const SCROLL_UP = { textEvent: { eventType: 1 } }
-/** Swipe down: scroll event 2 (SCROLL_BOTTOM_EVENT) moves the ▶ cursor up one row. */
-const SCROLL_DOWN = { textEvent: { eventType: 2 } }
+/** SCROLL_TOP_EVENT (1): swipe up — moves the ▶ cursor up / turns to the previous (newer) page. */
+const SCROLL_TOP = { textEvent: { eventType: 1 } }
+/** SCROLL_BOTTOM_EVENT (2): swipe down — moves the ▶ cursor down / turns to the next (older) page. */
+const SCROLL_BOTTOM = { textEvent: { eventType: 2 } }
 /** One temple tap: protobuf omits CLICK_EVENT(0), so eventType is undefined. */
 const TAP = { sysEvent: {} }
 
@@ -203,13 +205,27 @@ describe('GlassesController end-to-end with the real relay server', () => {
     expect(controller.getStatus().screen).toBe('room')
     expect(bridge.content).toContain('모임방 (15명)')
     expect(bridge.content).toContain('[10:30] 민수')
+    // Every screen keeps the same fixed two-container layout (evt + main), never rebuilt.
+    expect(bridge.page.containerTotalNum).toBe(2)
+    expect(bridge.container('evt').isEventCapture).toBe(1)
+    expect(bridge.container('evt').content).toBe(' ')
+    expect(bridge.container('main').containerID).toBe(2)
+    expect(bridge.container('main').isEventCapture).toBe(0)
+    expect(bridge.rebuildCalls).toBe(0)
+    // Room screen: header, separator, body lines, separator, footer.
+    expect(bridge.lines[0]).toBe('모임방 (15명)')
+    expect(bridge.lines[1]).toBe('────────────────')
+    expect(bridge.lines[bridge.lines.length - 2]).toBe('────────────────')
+    expect(bridge.lines[bridge.lines.length - 1]).toBe('탭: 답장메뉴 · 링 길게: 음성 · 두 번: 목록')
 
     // Tap on the text container opens the reply menu as a ▶ cursor list.
     bridge.emit(TAP)
     await waitFor(() => bridge.content.includes('목록으로'), 2000, 'reply menu')
     expect(controller.getStatus().screen).toBe('menu')
+    expect(bridge.page.containerTotalNum).toBe(2)
     expect(bridge.container('evt').isEventCapture).toBe(1)
     expect(bridge.container('main').isEventCapture).toBe(0)
+    expect(bridge.rebuildCalls).toBe(0)
     expect(bridge.lines).toEqual([
       '답장 보내기 · 모임방',
       '────────────────',
@@ -297,8 +313,8 @@ describe('GlassesController end-to-end with the real relay server', () => {
     await waitFor(() => controller.getStatus().screen === 'menu', 2000, 'menu')
     await waitFor(() => bridge.content.includes('음성 답장'), 2000, 'menu rendered')
 
-    // Swipe up 5 times moves the ▶ cursor to the tap-triggered voice fallback (index 5).
-    for (let i = 0; i < 5; i += 1) bridge.emit(SCROLL_UP)
+    // Swipe down (SCROLL_BOTTOM) 5 times moves the ▶ cursor to the tap-triggered voice fallback (index 5).
+    for (let i = 0; i < 5; i += 1) bridge.emit(SCROLL_BOTTOM)
     await waitFor(() => bridge.content.includes('▶ 음성 답장'), 2000, 'voice row selected')
     bridge.emit(TAP)
     await waitFor(() => controller.getStatus().screen === 'recording', 2000, 'recording')
@@ -362,7 +378,7 @@ describe('GlassesController end-to-end with the real relay server', () => {
     await waitFor(() => controller.getStatus().screen === 'stt_wait', 2000, 'ring release -> stt_wait')
   })
 
-  it('shows a long conversation as one scrollable page without 1/3 page labels', async () => {
+  it('paginates a long conversation into 6-line pages and flips pages with SCROLL_BOTTOM/SCROLL_TOP', async () => {
     const server = await startRelay()
     cleanups.push(() => server.close())
 
@@ -405,14 +421,41 @@ describe('GlassesController end-to-end with the real relay server', () => {
     expect(bridge.lines[2]).toContain('▶ 모임방 (15명)')
 
     bridge.emit(TAP)
-    // rebuildPageContainer caps content at 1,000 chars, so the full page follows via upgrade.
-    await waitFor(() => bridge.updates.length > 0 && bridge.content.includes('메시지 80'), 2000, 'long room page')
-    expect(controller.getStatus().screen).toBe('room')
-    expect(bridge.content.startsWith('모임방 (15명)\n')).toBe(true)
-    expect(bridge.content).not.toContain('1/2')
+    await waitFor(() => controller.getStatus().screen === 'room', 2000, 'room opened')
+    await waitFor(() => bridge.content.includes('메시지 80'), 2000, 'newest page')
+    expect(bridge.page.containerTotalNum).toBe(2)
+    expect(bridge.container('evt').isEventCapture).toBe(1)
+    expect(bridge.container('main').containerID).toBe(2)
+    expect(bridge.container('main').isEventCapture).toBe(0)
+    expect(bridge.rebuildCalls).toBe(0)
+    // Header + separator + up to 6 body lines + separator + footer = 10 lines.
+    expect(bridge.lines).toHaveLength(10)
+    expect(bridge.lines[0]).toMatch(/^모임방 \(15명\) · 1\/\d+$/)
+    expect(bridge.lines[1]).toBe('────────────────')
+    expect(bridge.lines[8]).toBe('────────────────')
+    expect(bridge.lines[9]).toBe('탭: 답장메뉴 · 링 길게: 음성 · 두 번: 목록')
+    expect(bridge.content.length).toBeLessThanOrEqual(1000)
+    for (const line of bridge.lines) expect(textWidthPx(line)).toBeLessThanOrEqual(WRAP_WIDTH)
+    const totalPages = Number(bridge.lines[0].split('/')[1])
+    expect(totalPages).toBeGreaterThan(1)
+
+    // Page 1 shows the newest messages (80, 79, 78); SCROLL_BOTTOM turns to the older page 2.
+    const page1 = bridge.content
+    expect(page1).toContain('메시지 80')
+    expect(page1).not.toContain('메시지 77 ')
+    bridge.emit(SCROLL_BOTTOM)
+    await waitFor(() => bridge.lines[0] === `모임방 (15명) · 2/${totalPages}`, 2000, 'page 2')
+    expect(bridge.content).toContain('메시지 77')
+    expect(bridge.content).not.toContain('메시지 80')
+    expect(bridge.lines).toHaveLength(10)
+    expect(bridge.content.length).toBeLessThanOrEqual(1000)
+    expect(bridge.rebuildCalls).toBe(0)
+
+    // SCROLL_TOP goes back to the previous (newer) page 1.
+    bridge.emit(SCROLL_TOP)
+    await waitFor(() => bridge.lines[0] === `모임방 (15명) · 1/${totalPages}`, 2000, 'back to page 1')
     expect(bridge.content).toContain('메시지 80')
-    expect(bridge.content).toContain('… 이전 메시지 더 있음')
-    expect(Array.from(bridge.content).length).toBeLessThanOrEqual(2000)
+    expect(bridge.rebuildCalls).toBe(0)
   })
 
   it('keeps a read room and its messages in the list and ignores a legacy clearedUpTo entry', async () => {
@@ -474,7 +517,7 @@ describe('GlassesController end-to-end with the real relay server', () => {
     // Opening the reply menu, moving the cursor to 목록으로 and tapping returns inside the room.
     bridge.emit(TAP)
     await waitFor(() => controller.getStatus().screen === 'menu', 2000, 'reply menu')
-    for (let i = 0; i < 6; i += 1) bridge.emit(SCROLL_UP)
+    for (let i = 0; i < 6; i += 1) bridge.emit(SCROLL_BOTTOM)
     await waitFor(() => bridge.content.includes('▶ 목록으로'), 2000, 'back row selected')
     bridge.emit(TAP)
     await waitFor(() => controller.getStatus().screen === 'room', 2000, 'back to room')
@@ -621,21 +664,27 @@ describe('GlassesController end-to-end with the real relay server', () => {
     expect(bridge.lines[8]).toContain('방7')
     for (const line of bridge.lines) expect(textWidthPx(line)).toBeLessThanOrEqual(WRAP_WIDTH)
 
-    // Swipe up (SCROLL_TOP_EVENT) moves the cursor down; the window follows it.
-    bridge.emit(SCROLL_UP)
+    // SCROLL_TOP at the first row stays on 방1 (clamped at the top).
+    bridge.emit(SCROLL_TOP)
+    await new Promise((r) => setTimeout(r, 80))
+    expect(bridge.lines[0]).toBe('대화방 1/12 · 위아래: 이동 · 탭: 열기')
+    expect(bridge.content).toContain('▶ 방1')
+
+    // Swipe down (SCROLL_BOTTOM_EVENT) moves the cursor down; the window follows it.
+    bridge.emit(SCROLL_BOTTOM)
     await waitFor(() => bridge.content.includes('▶ 방2'), 2000, 'cursor on 방2')
-    for (let i = 0; i < 4; i += 1) bridge.emit(SCROLL_UP)
+    for (let i = 0; i < 4; i += 1) bridge.emit(SCROLL_BOTTOM)
     await waitFor(() => bridge.content.includes('▶ 방6'), 2000, 'cursor on 방6')
     expect(bridge.lines[0]).toBe('대화방 6/12 · 위아래: 이동 · 탭: 열기')
 
-    // Swipe down (SCROLL_BOTTOM_EVENT) moves it back and clamps at the first row.
-    bridge.emit(SCROLL_DOWN)
+    // Swipe up (SCROLL_TOP_EVENT) moves it back and clamps at the first row.
+    bridge.emit(SCROLL_TOP)
     await waitFor(() => bridge.content.includes('▶ 방5'), 2000, 'cursor back on 방5')
-    for (let i = 0; i < 10; i += 1) bridge.emit(SCROLL_DOWN)
+    for (let i = 0; i < 10; i += 1) bridge.emit(SCROLL_TOP)
     await waitFor(() => bridge.content.includes('▶ 방1'), 2000, 'cursor clamped on 방1')
 
     // Go to the 9th room (off the first window) and open it with a single tap.
-    for (let i = 0; i < 8; i += 1) bridge.emit(SCROLL_UP)
+    for (let i = 0; i < 8; i += 1) bridge.emit(SCROLL_BOTTOM)
     await waitFor(() => bridge.content.includes('▶ 방9'), 2000, 'cursor on 방9')
     expect(bridge.lines).toHaveLength(9)
     bridge.emit(TAP)
