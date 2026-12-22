@@ -470,16 +470,22 @@ export class GlassesController {
       this.scheduleRender()
       return
     }
-    if (sysType === OsEventTypeList.DOUBLE_CLICK_EVENT) {
+    // Even G2 delivers taps and double taps on a capturing TextContainer (`evt`
+    // or `main`, isEventCapture 1) through `textEvent` as well as `sysEvent`.
+    // Checking only `sysType` made the cursor list ignore every tap (v0.3.3).
+    if (sysType === OsEventTypeList.DOUBLE_CLICK_EVENT || textType === OsEventTypeList.DOUBLE_CLICK_EVENT) {
       await this.handleDoubleClick()
       return
     }
-    if (sysType === OsEventTypeList.LONG_PRESS_EVENT) {
+    if (sysType === OsEventTypeList.LONG_PRESS_EVENT || textType === OsEventTypeList.LONG_PRESS_EVENT) {
       // Tap-then-long-press starts (SDK 0.0.14+). Only the R1 ring triggers voice reply.
       if (sysSource === EventSourceType.TOUCH_EVENT_FROM_RING) await this.startRecording('ring')
       return
     }
-    if (sysType === OsEventTypeList.LONG_PRESS_RELEASE_EVENT) {
+    if (
+      sysType === OsEventTypeList.LONG_PRESS_RELEASE_EVENT ||
+      textType === OsEventTypeList.LONG_PRESS_RELEASE_EVENT
+    ) {
       if (sysSource === EventSourceType.TOUCH_EVENT_FROM_RING) await this.finishRecording()
       return
     }
@@ -496,7 +502,7 @@ export class GlassesController {
       this.handleScroll(-1) // swipe down -> newer page
       return
     }
-    if (sysType === OsEventTypeList.CLICK_EVENT) {
+    if (sysType === OsEventTypeList.CLICK_EVENT || textType === OsEventTypeList.CLICK_EVENT) {
       await this.handleClick()
     }
   }

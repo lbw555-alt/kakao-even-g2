@@ -1,7 +1,7 @@
 {
   "name": "kakao-even-g2-app",
   "private": true,
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Stage-1 KakaoTalk notification viewer + quick/voice reply for Even Realities G2",
   "type": "module",
   "scripts": {

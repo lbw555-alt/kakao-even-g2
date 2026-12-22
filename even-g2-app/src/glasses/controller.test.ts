@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createRequire } from 'node:module'
-import { validateEvenHubPageContainer, type EvenAppBridge } from '@evenrealities/even_hub_sdk'
+import { OsEventTypeList, validateEvenHubPageContainer, type EvenAppBridge } from '@evenrealities/even_hub_sdk'
 import { GlassesController } from './controller'
 import { textWidthPx, WRAP_WIDTH } from '../lib/format'
 import { encryptText, decryptText } from '../lib/crypto'
@@ -651,6 +651,77 @@ describe('GlassesController end-to-end with the real relay server', () => {
     bridge.emit({ listEvent: { containerID: 1, currentSelectItemIndex: 1 } })
     await waitFor(() => controller.getStatus().screen === 'room', 2000, 'room opened by listEvent')
     await waitFor(() => bridge.content.includes('2번 방 메시지'), 2000, 'room 2 content')
+  })
+
+  it('handles single tap and double tap delivered as textEvent (isEventCapture TextContainer)', async () => {
+    const server = await startRelay()
+    cleanups.push(() => server.close())
+
+    const now = new Date(2026, 11, 23, 4, 0).getTime()
+    const stateBlob = await encryptText(
+      JSON.stringify({
+        v: 1,
+        updatedAt: now,
+        rooms: [
+          {
+            id: '모임방',
+            name: '모임방',
+            memberCount: 15,
+            unread: 1,
+            updatedAt: now,
+            canReply: true,
+            messages: [{ sender: '민수', text: '밥 먹자', time: now }],
+          },
+        ],
+      }),
+      CONTENT_PASS,
+    )
+    expect((await api(server.base, 'POST', '/kakao/state', { blob: stateBlob })).status).toBe(200)
+
+    const bridge = new FakeBridge()
+    const store = makeMemoryStore()
+    const controller = new GlassesController({
+      bridge: bridge as unknown as EvenAppBridge,
+      store,
+      settings: { serverUrl: server.base, accessKey: ACCESS_KEY, contentPass: CONTENT_PASS },
+    })
+    cleanups.push(() => controller.stop())
+    await controller.start()
+    await waitFor(() => bridge.content.includes('모임방'), 4000, 'room list')
+
+    // Even G2 sends taps on a capturing TextContainer only as textEvent (no sysEvent).
+    bridge.emit({ textEvent: { eventType: OsEventTypeList.CLICK_EVENT } })
+    await waitFor(() => controller.getStatus().screen === 'room', 2000, 'room opened by textEvent tap')
+    await waitFor(() => bridge.content.includes('밥 먹자'), 2000, 'room content')
+
+    // A second textEvent tap opens the reply menu.
+    bridge.emit({ textEvent: { eventType: OsEventTypeList.CLICK_EVENT } })
+    await waitFor(() => controller.getStatus().screen === 'menu', 2000, 'menu opened by textEvent tap')
+    await waitFor(() => bridge.content.includes('목록으로'), 2000, 'menu rendered')
+
+    // textEvent tap on the cursor row "네" selects the quick reply and sends it.
+    bridge.emit({ textEvent: { eventType: OsEventTypeList.CLICK_EVENT } })
+    await new Promise((r) => setTimeout(r, 120))
+    const pollBridge = await api(server.base, 'GET', '/kakao/poll?role=bridge&wait=2000&cursor=0')
+    const command = pollBridge.json.commands[0]
+    expect(command).toBeTruthy()
+    expect(command.type).toBe('send')
+    expect(JSON.parse(await decryptText(command.blob, CONTENT_PASS))).toMatchObject({ roomId: '모임방', text: '네' })
+    await api(server.base, 'POST', '/kakao/event', { type: 'send_result', cmdId: command.cmdId, ok: true })
+    await waitFor(() => controller.getStatus().screen === 'result', 3000, 'result screen')
+
+    // textEvent tap on the result screen returns to the room.
+    bridge.emit({ textEvent: { eventType: OsEventTypeList.CLICK_EVENT } })
+    await waitFor(() => controller.getStatus().screen === 'room', 2000, 'result -> room by textEvent tap')
+
+    // textEvent double tap in the room returns to the room list.
+    bridge.emit({ textEvent: { eventType: OsEventTypeList.DOUBLE_CLICK_EVENT } })
+    await waitFor(() => controller.getStatus().screen === 'list', 2000, 'room -> list by textEvent double tap')
+
+    // textEvent double tap on the list asks the OS to confirm exit.
+    bridge.emit({ textEvent: { eventType: OsEventTypeList.DOUBLE_CLICK_EVENT } })
+    await waitFor(() => bridge.shutdownCalls.length === 1, 2000, 'shutdown by textEvent double tap')
+    expect(bridge.shutdownCalls[0]).toBe(1)
   })
 
   it('shows the setup message when settings are incomplete', async () => {
