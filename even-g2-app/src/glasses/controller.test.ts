@@ -375,7 +375,7 @@ describe('GlassesController end-to-end with the real relay server', () => {
     expect(Array.from(bridge.content).length).toBeLessThanOrEqual(2000)
   })
 
-  it('hides a room after reading it and shows it again when a new message arrives', async () => {
+  it('keeps a read room and its messages in the list and ignores a legacy clearedUpTo entry', async () => {
     const server = await startRelay()
     cleanups.push(() => server.close())
 
@@ -410,6 +410,9 @@ describe('GlassesController end-to-end with the real relay server', () => {
 
     const bridge = new FakeBridge()
     const store = makeMemoryStore()
+    // A previous version (v0.3.0/v0.3.1) saved read timestamps here. They must be ignored.
+    const legacyCleared = JSON.stringify({ 모임방: t0 + 60_000 })
+    store.data.kakaoClearedUpTo = legacyCleared
     const settings: Settings = { serverUrl: server.base, accessKey: ACCESS_KEY, contentPass: CONTENT_PASS }
     const controller = new GlassesController({
       bridge: bridge as unknown as EvenAppBridge,
@@ -422,28 +425,28 @@ describe('GlassesController end-to-end with the real relay server', () => {
     expect(bridge.listItems[0]).toContain('모임방')
     expect(bridge.listItems[1]).toContain('가족방')
 
-    // Open 모임방 and read its messages.
+    // Open 모임방 and read its messages — the legacy clearedUpTo entry does not trim them.
     bridge.emit({ listEvent: { containerID: 1, currentSelectItemIndex: 0 } })
     await waitFor(() => controller.getStatus().screen === 'room', 2000, 'room view')
     await waitFor(() => bridge.content.includes('읽을 메시지'), 2000, 'room message')
+    expect(bridge.content).toContain('첫 메시지')
 
-    // Opening the reply menu and coming back inside the room must not clear it.
+    // Opening the reply menu and coming back inside the room changes nothing.
     bridge.emit({ sysEvent: {} })
     await waitFor(() => controller.getStatus().screen === 'menu', 2000, 'reply menu')
-    expect(store.data.kakaoClearedUpTo).toBeUndefined()
     bridge.emit({ listEvent: { containerID: 2, currentSelectItemIndex: 6 } }) // 목록으로 (back to room)
     await waitFor(() => controller.getStatus().screen === 'room', 2000, 'back to room')
-    expect(store.data.kakaoClearedUpTo).toBeUndefined()
+    expect(store.data.kakaoClearedUpTo).toBe(legacyCleared)
 
-    // Double tap: room -> list marks the room read up to its newest message.
+    // Double tap: room -> list. The read room stays visible and no clearedUpTo is saved.
     bridge.emit({ sysEvent: { eventType: 3 } })
     await waitFor(() => controller.getStatus().screen === 'list', 2000, 'back to list')
-    await waitFor(() => bridge.listItems.length === 1, 2000, 'read room hidden')
-    expect(bridge.listItems[0]).toContain('가족방')
-    expect(JSON.parse(store.data.kakaoClearedUpTo)).toEqual({ 모임방: t0 + 60_000 })
+    await waitFor(() => bridge.listItems.length === 2, 2000, 'both rooms still listed')
+    expect(bridge.listItems[0]).toContain('모임방')
+    expect(bridge.listItems[1]).toContain('가족방')
+    expect(store.data.kakaoClearedUpTo).toBe(legacyCleared)
 
-    // The cleared state is persisted: a fresh controller with the same store
-    // keeps 모임방 hidden when the same state is sent again.
+    // The room stays in the list after a restart, and reopening it shows the whole conversation.
     controller.stop()
     const bridge2 = new FakeBridge()
     const controller2 = new GlassesController({
@@ -454,10 +457,16 @@ describe('GlassesController end-to-end with the real relay server', () => {
     cleanups.push(() => controller2.stop())
     await controller2.start()
     await postState([roomA, roomB])
-    await waitFor(() => bridge2.listItems.length === 1, 4000, 'persisted hidden room')
-    expect(bridge2.listItems[0]).toContain('가족방')
+    await waitFor(() => bridge2.listItems.length === 2, 4000, 'room still listed after restart')
+    expect(bridge2.listItems[0]).toContain('모임방')
+    expect(bridge2.listItems[1]).toContain('가족방')
 
-    // A new message in 모임방 brings the room back with only that new message.
+    bridge2.emit({ listEvent: { containerID: 1, currentSelectItemIndex: 0 } })
+    await waitFor(() => controller2.getStatus().screen === 'room', 2000, 'reopened room')
+    await waitFor(() => bridge2.content.includes('읽을 메시지'), 2000, 'read message still visible')
+    expect(bridge2.content).toContain('첫 메시지')
+
+    // A new message in 모임방 arrives and is appended to the existing conversation.
     await postState([
       {
         ...roomA,
@@ -467,13 +476,9 @@ describe('GlassesController end-to-end with the real relay server', () => {
       },
       roomB,
     ])
-    await waitFor(() => bridge2.listItems.length === 2, 4000, 'room back with new message')
-    expect(bridge2.listItems[0]).toContain('모임방')
-    bridge2.emit({ listEvent: { containerID: 1, currentSelectItemIndex: 0 } })
-    await waitFor(() => controller2.getStatus().screen === 'room', 2000, 'reopened room')
-    await waitFor(() => bridge2.content.includes('새 메시지'), 2000, 'new message visible')
-    expect(bridge2.content).not.toContain('읽을 메시지')
-    expect(bridge2.content).not.toContain('첫 메시지')
+    await waitFor(() => bridge2.content.includes('새 메시지'), 4000, 'new message visible')
+    expect(bridge2.content).toContain('읽을 메시지')
+    expect(bridge2.content).toContain('첫 메시지')
   })
 
   it('polls with stateVersion 0 after a restart so the room list loads even when the saved stateVersion matches the server', async () => {

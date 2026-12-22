@@ -33,15 +33,7 @@ import {
   type Room,
   type Settings,
 } from '../lib/protocol'
-import {
-  loadClearedUpTo,
-  loadCursor,
-  saveClearedUpTo,
-  saveCursor,
-  saveEpoch,
-  type ClearedUpToMap,
-  type StorageBackend,
-} from '../lib/storage'
+import { loadCursor, saveCursor, saveEpoch, type StorageBackend } from '../lib/storage'
 
 type Screen =
   | 'loading'
@@ -139,7 +131,6 @@ export class GlassesController {
   private unsubscribeHub: (() => void) | null = null
   private pollAbort: AbortController | null = null
   private cursor = 0
-  private clearedUpTo: ClearedUpToMap = {}
   private stateVersion = 0
   private epoch: string | null = null
   private bridgeOnline = false
@@ -167,17 +158,13 @@ export class GlassesController {
     if (this.started) return
     this.started = true
     this.unsubscribeHub = this.bridge.onEvenHubEvent((event) => this.onEvenHubEvent(event))
-    const [saved, cleared] = await Promise.all([
-      loadCursor(this.store).catch(() => ({ cursor: 0, stateVersion: 0, epoch: '' })),
-      loadClearedUpTo(this.store).catch(() => ({})),
-    ])
+    const saved = await loadCursor(this.store).catch(() => ({ cursor: 0, stateVersion: 0, epoch: '' }))
     this.cursor = saved.cursor
     // Rooms live only in memory, so after a restart the list is empty even when
     // the saved stateVersion matches the server's. Always start at 0 so the first
     // poll returns the current state blob instead of leaving the screen on 'loading'.
     this.stateVersion = 0
     this.epoch = saved.epoch || null
-    this.clearedUpTo = cleared
 
     if (!isSettingsComplete(this.settings)) {
       this.screen = 'setup'
@@ -204,15 +191,11 @@ export class GlassesController {
     this.pageIndex = 0
     this.pending = null
     this.cursor = 0
-    this.clearedUpTo = {}
     this.stateVersion = 0
     this.epoch = null
     this.lastError = null
     this.bridgeOnline = false
-    await Promise.all([
-      saveCursor(this.store, 0, 0, '').catch(() => undefined),
-      saveClearedUpTo(this.store, {}).catch(() => undefined),
-    ])
+    await saveCursor(this.store, 0, 0, '').catch(() => undefined)
 
     if (!isSettingsComplete(next)) {
       this.screen = 'setup'
@@ -346,7 +329,7 @@ export class GlassesController {
         }
       }
       const room = this.getCurrentRoom()
-      if (room) this.pages = buildConversationPages(this.unreadRoom(room) ?? { ...room, messages: [] })
+      if (room) this.pages = buildConversationPages(this.unreadRoom(room))
       if (this.pages.length > 0) this.pageIndex = Math.min(this.pageIndex, this.pages.length - 1)
       if (this.screen === 'list' || this.screen === 'room' || this.screen === 'menu' || this.screen === 'loading' || this.screen === 'error') {
         if (this.screen === 'loading' || this.screen === 'error') this.screen = 'list'
@@ -496,7 +479,7 @@ export class GlassesController {
         return
       case 'room':
         // Double tap in the conversation view goes back to the room list.
-        // Everything seen in the room is marked read on the way out.
+        // Read rooms and their messages stay in the list so the user can reply later.
         this.returnToList()
         return
       case 'stt_confirm':
@@ -602,8 +585,7 @@ export class GlassesController {
 
   private openRoom(room: Room): void {
     this.currentRoomId = room.id
-    const unread = this.unreadRoom(room)
-    this.pages = buildConversationPages(unread ?? { ...room, messages: [] })
+    this.pages = buildConversationPages(this.unreadRoom(room))
     this.pageIndex = 0
     this.screen = 'room'
     this.scheduleRender()
@@ -751,53 +733,26 @@ export class GlassesController {
     return this.rooms.find((r) => r.id === this.currentRoomId) ?? null
   }
 
-  /** A room as the user still has to see it: messages at or before clearedUpTo[room.id] are dropped. */
-  private unreadRoom(room: Room): Room | null {
-    const cleared = this.clearedUpTo[room.id] ?? 0
-    const messages =
-      cleared > 0
-        ? room.messages.filter((m) => !(typeof m.time === 'number' && m.time <= cleared))
-        : room.messages
-    if (messages.length === 0) return null
-    return messages === room.messages ? room : { ...room, messages }
+  /**
+   * A room as shown on the glasses. Reading a room no longer hides it or its
+   * messages (v0.3.2), so the full conversation is always kept — including
+   * when an older install still has a clearedUpTo entry in localStorage, which
+   * is simply ignored.
+   */
+  private unreadRoom(room: Room): Room {
+    return room
   }
 
   private visibleRooms(): Room[] {
-    const out: Room[] = []
-    for (const room of this.rooms) {
-      const unread = this.unreadRoom(room)
-      if (unread) out.push(unread)
-    }
-    return out
-  }
-
-  private latestRoomMessageTime(room: Room): number {
-    let latest = 0
-    for (const m of room.messages) {
-      if (typeof m.time === 'number' && Number.isFinite(m.time) && m.time > latest) latest = m.time
-    }
-    if (latest === 0 && typeof room.updatedAt === 'number' && Number.isFinite(room.updatedAt)) {
-      latest = room.updatedAt
-    }
-    return latest
+    return this.rooms
   }
 
   /**
    * Leaving the current room (or its reply menu / result screen) for the room
-   * list marks every message seen in that room as read. Recording or replying
-   * while inside the room never clears anything; only this trip back to the
-   * list updates clearedUpTo.
+   * list. Rooms and messages stay visible so the user can reply to a room
+   * again later; nothing is marked read or hidden here.
    */
   private returnToList(): void {
-    const room = this.getCurrentRoom()
-    if (room) {
-      const latest = this.latestRoomMessageTime(room)
-      const prev = this.clearedUpTo[room.id] ?? 0
-      if (latest > prev) {
-        this.clearedUpTo = { ...this.clearedUpTo, [room.id]: latest }
-        void saveClearedUpTo(this.store, this.clearedUpTo).catch(() => undefined)
-      }
-    }
     this.screen = 'list'
     this.scheduleRender()
     this.emitStatus()
@@ -854,7 +809,7 @@ export class GlassesController {
           return { kind: 'text', layoutKey: 'text', content: '대화방을 찾을 수 없습니다.\n두 번 탭: 목록' }
         }
         if (this.pages.length === 0) {
-          this.pages = buildConversationPages(this.unreadRoom(room) ?? { ...room, messages: [] })
+          this.pages = buildConversationPages(this.unreadRoom(room))
         }
         const pageText = this.pages[this.pageIndex] ?? this.pages[0] ?? ''
         const header = formatRoomHeader(room, this.pageIndex, this.pages.length)
