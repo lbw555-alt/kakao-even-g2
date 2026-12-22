@@ -96,6 +96,10 @@ const TAP = { sysEvent: {} }
 /** R1 ring long press start (LONG_PRESS_EVENT=9) / release (10) with eventSource TOUCH_EVENT_FROM_RING=2. */
 const RING_LONG_PRESS = { sysEvent: { eventType: 9, eventSource: 2 } }
 const RING_LONG_PRESS_RELEASE = { sysEvent: { eventType: 10, eventSource: 2 } }
+/** R1 ring swipe: SCROLL_TOP_EVENT (1) / SCROLL_BOTTOM_EVENT (2) arrive through sysEvent with TOUCH_EVENT_FROM_RING=2. */
+const RING_SCROLL_TOP = { sysEvent: { eventType: 1, eventSource: 2 } }
+const RING_SCROLL_BOTTOM = { sysEvent: { eventType: 2, eventSource: 2 } }
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 /** Right temple long press (TOUCH_EVENT_FROM_GLASSES_R=1) — not the ring. */
 const TEMPLE_LONG_PRESS = { sysEvent: { eventType: 9, eventSource: 1 } }
 
@@ -678,34 +682,46 @@ describe('GlassesController end-to-end with the real relay server', () => {
     // Swipe down (SCROLL_BOTTOM_EVENT) moves the cursor down; the window follows it.
     bridge.emit(SCROLL_BOTTOM)
     await waitFor(() => bridge.content.includes('▶ 방2'), 2000, 'cursor on 방2')
-    for (let i = 0; i < 4; i += 1) bridge.emit(SCROLL_BOTTOM)
-    await waitFor(() => bridge.content.includes('▶ 방6'), 2000, 'cursor on 방6')
+    // Spaced-out swipes (more than 350 ms apart) always move exactly one row.
+    for (let target = 3; target <= 6; target += 1) {
+      await sleep(380)
+      bridge.emit(SCROLL_BOTTOM)
+      await waitFor(() => bridge.content.includes(`▶ 방${target}`), 2000, `cursor on 방${target}`)
+    }
     expect(bridge.lines[0]).toBe('대화방 6/12 · 위아래: 이동 · 탭: 열기')
 
-    // Swipe up (SCROLL_TOP_EVENT) moves it back and clamps at the first row.
+    // Swipe up (SCROLL_TOP_EVENT) reverses direction → one row back; a rapid burst
+    // then accelerates (1 → 2 → 3) and clamps at the first row.
     bridge.emit(SCROLL_TOP)
     await waitFor(() => bridge.content.includes('▶ 방5'), 2000, 'cursor back on 방5')
-    for (let i = 0; i < 10; i += 1) bridge.emit(SCROLL_TOP)
+    for (let i = 0; i < 6; i += 1) bridge.emit(SCROLL_TOP)
     await waitFor(() => bridge.content.includes('▶ 방1'), 2000, 'cursor clamped on 방1')
 
-    // Go to the 9th room (off the first window) and open it with a single tap.
-    for (let i = 0; i < 8; i += 1) bridge.emit(SCROLL_BOTTOM)
-    await waitFor(() => bridge.content.includes('▶ 방9'), 2000, 'cursor on 방9')
+    // Slow swipes to 방3, then three rapid swipes: +2 (→ 방5), +3 (→ 방8), +3 (→ 방11).
+    await sleep(380)
+    bridge.emit(SCROLL_BOTTOM)
+    await waitFor(() => bridge.content.includes('▶ 방2'), 2000, 'cursor on 방2 again')
+    await sleep(380)
+    bridge.emit(SCROLL_BOTTOM)
+    await waitFor(() => bridge.content.includes('▶ 방3'), 2000, 'cursor on 방3 again')
+    for (let i = 0; i < 3; i += 1) bridge.emit(SCROLL_BOTTOM)
+    await waitFor(() => bridge.content.includes('▶ 방11'), 2000, 'accelerated cursor on 방11')
     expect(bridge.lines).toHaveLength(9)
+    expect(bridge.lines[0]).toBe('대화방 11/12 · 위아래: 이동 · 탭: 열기')
     bridge.emit(TAP)
     await waitFor(() => controller.getStatus().screen === 'room', 2000, 'room opened by tap')
-    await waitFor(() => bridge.content.includes('9번 방 메시지'), 2000, 'room 9 content')
+    await waitFor(() => bridge.content.includes('11번 방 메시지'), 2000, 'room 11 content')
 
     // Back to the list: the cursor stays on the room that was just read.
     bridge.emit({ sysEvent: { eventType: 3 } })
     await waitFor(() => controller.getStatus().screen === 'list', 2000, 'back to list')
-    await waitFor(() => bridge.content.includes('▶ 방9'), 2000, 'cursor kept on 방9')
+    await waitFor(() => bridge.content.includes('▶ 방11'), 2000, 'cursor kept on 방11')
 
     // A ListContainer-style listEvent still selects the room (compatibility).
     bridge.emit({ listEvent: { containerID: 1, currentSelectItemIndex: 1 } })
     await waitFor(() => controller.getStatus().screen === 'room', 2000, 'room opened by listEvent')
     await waitFor(() => bridge.content.includes('2번 방 메시지'), 2000, 'room 2 content')
-  })
+  }, 20000)
 
   it('handles single tap and double tap delivered as textEvent (isEventCapture TextContainer)', async () => {
     const server = await startRelay()
@@ -778,7 +794,7 @@ describe('GlassesController end-to-end with the real relay server', () => {
     expect(bridge.shutdownCalls[0]).toBe(1)
   })
 
-  it('hides the room under the ▶ cursor on an R1 ring long press, persists it and restores it when a newer message arrives', async () => {
+  it('asks to confirm with 아니요/네 on an R1 ring long press, hides the room only on 네, persists it and restores it when a newer message arrives', async () => {
     const server = await startRelay()
     cleanups.push(() => server.close())
 
@@ -833,8 +849,74 @@ describe('GlassesController end-to-end with the real relay server', () => {
     expect(bridge.lines[3]).toContain('가족방')
     expect(bridge.lines[4]).toContain('동호회')
 
-    // R1 ring long press on the list hides the room under the ▶ cursor immediately.
+    // R1 ring long press on the list opens the delete confirmation instead of hiding right away.
     bridge.emit(RING_LONG_PRESS)
+    await waitFor(() => controller.getStatus().screen === 'confirm_hide', 2000, 'confirm screen')
+    await waitFor(() => bridge.content.includes('이 대화방을 목록에서 삭제할까요?'), 2000, 'confirm rendered')
+    expect(controller.getStatus().roomsCount).toBe(3)
+    expect(controller.getStatus().recording).toBe(false)
+    expect(bridge.audioControlCalls).toHaveLength(0)
+    expect(bridge.lines).toEqual([
+      '이 대화방을 목록에서 삭제할까요?',
+      '────────────────',
+      '모임방',
+      '',
+      '▶ 아니요',
+      '  네',
+      '',
+      '위아래: 선택 · 탭: 확인 · 두 번: 취소',
+    ])
+    for (const line of bridge.lines) expect(textWidthPx(line)).toBeLessThanOrEqual(WRAP_WIDTH)
+    expect(bridge.page.containerTotalNum).toBe(2)
+    expect(bridge.container('evt').isEventCapture).toBe(1)
+    expect(bridge.container('main').isEventCapture).toBe(0)
+    expect(bridge.rebuildCalls).toBe(0)
+    expect(store.data.kakaoHiddenRooms).toBeUndefined()
+
+    // A ring long press or release on the confirmation screen is ignored (no recording, no change).
+    bridge.emit(RING_LONG_PRESS)
+    bridge.emit(RING_LONG_PRESS_RELEASE)
+    await sleep(80)
+    expect(controller.getStatus().screen).toBe('confirm_hide')
+    expect(controller.getStatus().recording).toBe(false)
+    expect(bridge.audioControlCalls).toHaveLength(0)
+    expect(bridge.content).toContain('▶ 아니요')
+
+    // Ring swipes move between 아니요 (0) and 네 (1).
+    bridge.emit(RING_SCROLL_BOTTOM)
+    await waitFor(() => bridge.content.includes('▶ 네'), 2000, 'cursor on 네')
+    expect(bridge.lines[4]).toBe('  아니요')
+    expect(bridge.lines[5]).toBe('▶ 네')
+    bridge.emit(RING_SCROLL_TOP)
+    await waitFor(() => bridge.content.includes('▶ 아니요'), 2000, 'cursor back on 아니요')
+    expect(bridge.lines[4]).toBe('▶ 아니요')
+    expect(bridge.lines[5]).toBe('  네')
+
+    // Tap on 아니요 (the default) returns to the list without hiding anything.
+    bridge.emit(TAP)
+    await waitFor(() => controller.getStatus().screen === 'list', 2000, '아니요 -> list')
+    await waitFor(() => bridge.content.includes('▶ 모임방'), 2000, 'room still listed after 아니요')
+    expect(controller.getStatus().roomsCount).toBe(3)
+    expect(bridge.lines[0]).toBe('대화방 1/3 · 위아래: 이동 · 탭: 열기')
+    expect(store.data.kakaoHiddenRooms).toBeUndefined()
+
+    // Double tap on the confirmation screen cancels it without hiding the room.
+    bridge.emit(RING_LONG_PRESS)
+    await waitFor(() => controller.getStatus().screen === 'confirm_hide', 2000, 'confirm screen again')
+    await waitFor(() => bridge.content.includes('이 대화방을 목록에서 삭제할까요?'), 2000, 'confirm rendered again')
+    bridge.emit({ sysEvent: { eventType: 3 } })
+    await waitFor(() => controller.getStatus().screen === 'list', 2000, 'double tap -> list')
+    expect(controller.getStatus().roomsCount).toBe(3)
+    expect(bridge.content).toContain('▶ 모임방')
+    expect(store.data.kakaoHiddenRooms).toBeUndefined()
+
+    // Ring long press -> swipe to 네 -> tap hides the room under the ▶ cursor and persists the hidden map.
+    bridge.emit(RING_LONG_PRESS)
+    await waitFor(() => controller.getStatus().screen === 'confirm_hide', 2000, 'confirm screen third time')
+    await waitFor(() => bridge.content.includes('▶ 아니요'), 2000, 'confirm default cursor')
+    bridge.emit(RING_SCROLL_BOTTOM)
+    await waitFor(() => bridge.content.includes('▶ 네'), 2000, 'cursor on 네 again')
+    bridge.emit(TAP)
     await waitFor(() => !bridge.content.includes('모임방'), 2000, 'room hidden from list')
     expect(controller.getStatus().screen).toBe('list')
     expect(controller.getStatus().roomsCount).toBe(2)
@@ -862,10 +944,16 @@ describe('GlassesController end-to-end with the real relay server', () => {
     expect(bridge.audioControlCalls).toHaveLength(0)
     expect(JSON.parse(store.data.kakaoHiddenRooms)).toEqual({ 모임방: t0 + 120_000 })
 
-    // Move the cursor to 동호회 and ring long-press: that cursor room is hidden and the cursor is clamped.
+    // Move the cursor to 동호회 and confirm with 네: that cursor room is hidden and the cursor is clamped.
     bridge.emit(SCROLL_BOTTOM)
     await waitFor(() => bridge.content.includes('▶ 동호회'), 2000, 'cursor on 동호회')
     bridge.emit(RING_LONG_PRESS)
+    await waitFor(() => controller.getStatus().screen === 'confirm_hide', 2000, 'confirm for 동호회')
+    await waitFor(() => bridge.lines[2] === '동호회', 2000, 'confirm names 동호회')
+    expect(bridge.content).toContain('▶ 아니요')
+    bridge.emit(SCROLL_BOTTOM)
+    await waitFor(() => bridge.content.includes('▶ 네'), 2000, '네 selected for 동호회')
+    bridge.emit(TAP)
     await waitFor(() => !bridge.content.includes('동호회'), 2000, '동호회 hidden')
     expect(controller.getStatus().roomsCount).toBe(1)
     expect(bridge.lines[0]).toBe('대화방 1/1 · 위아래: 이동 · 탭: 열기')
@@ -922,6 +1010,11 @@ describe('GlassesController end-to-end with the real relay server', () => {
 
     // applySettings resets the hidden map in memory and in storage.
     bridge2.emit(RING_LONG_PRESS)
+    await waitFor(() => controller2.getStatus().screen === 'confirm_hide', 2000, 'confirm again before applySettings')
+    await waitFor(() => bridge2.content.includes('▶ 아니요'), 2000, 'confirm rendered before applySettings')
+    bridge2.emit(RING_SCROLL_BOTTOM)
+    await waitFor(() => bridge2.content.includes('▶ 네'), 2000, '네 selected before applySettings')
+    bridge2.emit(TAP)
     await waitFor(() => !bridge2.content.includes('동호회'), 2000, 'hide again before applySettings')
     expect(Object.keys(JSON.parse(store.data.kakaoHiddenRooms))).toContain('동호회')
     await controller2.applySettings(settings)
@@ -929,6 +1022,115 @@ describe('GlassesController end-to-end with the real relay server', () => {
     expect(controller2.getStatus().roomsCount).toBe(3)
     expect(store.data.kakaoHiddenRooms).toBe('{}')
   })
+
+  it('accelerates rapid same-direction list scrolling (1→2→3 rows) and resets on direction change or a pause', async () => {
+    const server = await startRelay()
+    cleanups.push(() => server.close())
+
+    const t0 = new Date(2026, 11, 23, 8, 0).getTime()
+    const rooms = Array.from({ length: 15 }, (_, i) => ({
+      id: `방${i + 1}`,
+      name: `방${i + 1}`,
+      memberCount: 3,
+      unread: 1,
+      updatedAt: t0 - i * 60_000,
+      canReply: true,
+      messages: [{ sender: '민수', text: `${i + 1}번 방 메시지`, time: t0 - i * 60_000 }],
+    }))
+    const blob = await encryptText(JSON.stringify({ v: 1, updatedAt: t0, rooms }), CONTENT_PASS)
+    expect((await api(server.base, 'POST', '/kakao/state', { blob })).status).toBe(200)
+
+    const bridge = new FakeBridge()
+    const store = makeMemoryStore()
+    const controller = new GlassesController({
+      bridge: bridge as unknown as EvenAppBridge,
+      store,
+      settings: { serverUrl: server.base, accessKey: ACCESS_KEY, contentPass: CONTENT_PASS },
+    })
+    cleanups.push(() => controller.stop())
+    await controller.start()
+    await waitFor(() => bridge.content.includes('▶ 방1'), 4000, 'room list')
+
+    // Three swipes within 350 ms (1 → 2 → 3 rows): 방1 → 방2 → 방4 → 방7.
+    bridge.emit(SCROLL_BOTTOM)
+    bridge.emit(SCROLL_BOTTOM)
+    bridge.emit(SCROLL_BOTTOM)
+    await waitFor(() => bridge.content.includes('▶ 방7'), 2000, 'accelerated to 방7')
+    expect(bridge.lines[0]).toBe('대화방 7/15 · 위아래: 이동 · 탭: 열기')
+
+    // A direction change always moves exactly one row (방7 → 방6).
+    bridge.emit(SCROLL_TOP)
+    await waitFor(() => bridge.content.includes('▶ 방6'), 2000, 'direction change moves one row to 방6')
+
+    // A pause longer than 350 ms resets the streak: one more swipe moves one row (방6 → 방5), not two.
+    await sleep(380)
+    bridge.emit(SCROLL_TOP)
+    await waitFor(() => bridge.content.includes('▶ 방5'), 2000, 'pause resets to one row (방5)')
+
+    // Switching direction and swiping fast again climbs 1 → 2 → 3: 방5 → 방6 → 방8 → 방11 → 방14.
+    bridge.emit(SCROLL_BOTTOM)
+    await waitFor(() => bridge.content.includes('▶ 방6'), 2000, 'direction change back to 방6')
+    bridge.emit(SCROLL_BOTTOM)
+    bridge.emit(SCROLL_BOTTOM)
+    bridge.emit(SCROLL_BOTTOM)
+    await waitFor(() => bridge.content.includes('▶ 방14'), 2000, 'accelerated to 방14')
+    expect(bridge.lines[0]).toBe('대화방 14/15 · 위아래: 이동 · 탭: 열기')
+
+    // Reaching the end clamps at the last room.
+    bridge.emit(SCROLL_BOTTOM)
+    await waitFor(() => bridge.content.includes('▶ 방15'), 2000, 'clamped on 방15')
+    expect(bridge.lines[0]).toBe('대화방 15/15 · 위아래: 이동 · 탭: 열기')
+  }, 15000)
+
+  it('handles R1 ring scroll events delivered through sysEvent (TOUCH_EVENT_FROM_RING) and counts a combined sys+text event once', async () => {
+    const server = await startRelay()
+    cleanups.push(() => server.close())
+
+    const t0 = new Date(2026, 11, 23, 8, 0).getTime()
+    const rooms = Array.from({ length: 8 }, (_, i) => ({
+      id: `방${i + 1}`,
+      name: `방${i + 1}`,
+      memberCount: 3,
+      unread: 1,
+      updatedAt: t0 - i * 60_000,
+      canReply: true,
+      messages: [{ sender: '민수', text: `${i + 1}번 방 메시지`, time: t0 - i * 60_000 }],
+    }))
+    const blob = await encryptText(JSON.stringify({ v: 1, updatedAt: t0, rooms }), CONTENT_PASS)
+    expect((await api(server.base, 'POST', '/kakao/state', { blob })).status).toBe(200)
+
+    const bridge = new FakeBridge()
+    const store = makeMemoryStore()
+    const controller = new GlassesController({
+      bridge: bridge as unknown as EvenAppBridge,
+      store,
+      settings: { serverUrl: server.base, accessKey: ACCESS_KEY, contentPass: CONTENT_PASS },
+    })
+    cleanups.push(() => controller.stop())
+    await controller.start()
+    await waitFor(() => bridge.content.includes('▶ 방1'), 4000, 'room list')
+
+    // R1 ring swipe down/up arrives through sysEvent (eventSource TOUCH_EVENT_FROM_RING).
+    bridge.emit(RING_SCROLL_BOTTOM)
+    await waitFor(() => bridge.content.includes('▶ 방2'), 2000, 'ring sysEvent scroll down to 방2')
+    await sleep(380)
+    bridge.emit(RING_SCROLL_TOP)
+    await waitFor(() => bridge.content.includes('▶ 방1'), 2000, 'ring sysEvent scroll up to 방1')
+
+    // An event carrying both sysEvent and textEvent scroll counts only once.
+    await sleep(380)
+    const combined = { sysEvent: { eventType: 2, eventSource: 2 }, textEvent: { eventType: 2 } }
+    bridge.emit(combined)
+    await waitFor(() => bridge.content.includes('▶ 방2'), 2000, 'combined scroll to 방2')
+    await sleep(80)
+    expect(bridge.content).toContain('▶ 방2')
+    // Second combined event within 350 ms = 2nd same-direction swipe = 2 rows → 방4
+    // (counting the same event twice would have moved 2+3 rows to 방7).
+    bridge.emit(combined)
+    await waitFor(() => bridge.content.includes('▶ 방4'), 2000, 'combined scroll to 방4 once')
+    await sleep(80)
+    expect(bridge.content).toContain('▶ 방4')
+  }, 15000)
 
   it('shows up to 30 rooms in the list (expanded from 20)', async () => {
     const server = await startRelay()

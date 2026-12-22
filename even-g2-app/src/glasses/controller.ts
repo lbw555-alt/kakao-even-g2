@@ -9,6 +9,7 @@ import {
   type EvenAppBridge,
   type EvenHubEvent,
 } from '@evenrealities/even_hub_sdk'
+import { replaceEmojis } from '../lib/emoji'
 import { RelayClient, RelayError } from '../lib/api'
 import { bytesToBase64, decryptText, encryptText } from '../lib/crypto'
 import {
@@ -17,6 +18,7 @@ import {
   formatRoomItem,
   formatTimeSeconds,
   limitChars,
+  sanitizeDisplayText,
   sortRooms,
   textWidthPx,
   truncateToWidth,
@@ -49,6 +51,7 @@ type Screen =
   | 'loading'
   | 'setup'
   | 'list'
+  | 'confirm_hide'
   | 'room'
   | 'menu'
   | 'recording'
@@ -89,6 +92,13 @@ export interface GlassesControllerOptions {
 
 const ROOM_PAGE_FOOTER = '탭: 답장메뉴 · 링 길게: 음성 · 두 번: 목록'
 const ROOM_PAGE_SEPARATOR = '────────────────'
+const CONFIRM_HIDE_HEADER = '이 대화방을 목록에서 삭제할까요?'
+const CONFIRM_HIDE_FOOTER = '위아래: 선택 · 탭: 확인 · 두 번: 취소'
+// Default cursor 0 = '아니요' so an accidental tap never deletes the room.
+const CONFIRM_HIDE_CHOICES = ['아니요', '네'] as const
+// Rapid swipes in the same direction within this window accelerate the list cursor: 1 → 2 → 3 rows.
+const LIST_SCROLL_ACCEL_WINDOW_MS = 350
+const LIST_SCROLL_MAX_STEP = 3
 // Even Hub SDK 0.0.16 limits: create/rebuild text containers accept at most
 // 1,000 characters; textContainerUpgrade accepts at most 2,000.
 const MAX_REBUILD_TEXT_CHARS = 1000
@@ -182,6 +192,12 @@ export class GlassesController {
   private resultBackScreen: Screen = 'room'
   private lastError: string | null = null
 
+  private confirmHideRoomId: string | null = null
+  private confirmHideIndex = 0
+  private listScrollDir = 0
+  private listScrollLastAt = 0
+  private listScrollStreak = 0
+
   private pending: { cmdId: string; kind: 'send' | 'stt'; text?: string; roomId?: string } | null = null
   private recording: { chunks: Uint8Array[]; bytes: number; via: 'ring' | 'tap' } | null = null
   private stoppingRecording = false
@@ -199,7 +215,7 @@ export class GlassesController {
 
   private pageCreated = false
   private lastRenderedContent: string | null = null
-  private renderTimer: ReturnType<typeof setTimeout> | null = null
+  private renderScheduled = false
   private renderQueued = false
   private renderRequested = false
   private bridgeChain: Promise<unknown> = Promise.resolve()
@@ -254,6 +270,9 @@ export class GlassesController {
     this.menuItems = []
     this.listIndex = 0
     this.menuIndex = 0
+    this.confirmHideRoomId = null
+    this.confirmHideIndex = 0
+    this.resetListScrollStreak()
     this.pending = null
     this.cursor = 0
     this.stateVersion = 0
@@ -288,7 +307,7 @@ export class GlassesController {
       this.unsubscribeHub()
       this.unsubscribeHub = null
     }
-    if (this.renderTimer) clearTimeout(this.renderTimer)
+    this.renderScheduled = false
   }
 
   private stopPolling(): void {
@@ -396,10 +415,25 @@ export class GlassesController {
           this.screen = 'list'
         }
       }
+      if (
+        this.screen === 'confirm_hide' &&
+        (!this.confirmHideRoomId || !this.rooms.some((r) => r.id === this.confirmHideRoomId))
+      ) {
+        this.confirmHideRoomId = null
+        this.confirmHideIndex = 0
+        this.screen = 'list'
+      }
       const room = this.getCurrentRoom()
       if (room) this.pages = buildConversationPages(this.unreadRoom(room))
       if (this.pages.length > 0) this.pageIndex = Math.min(this.pageIndex, this.pages.length - 1)
-      if (this.screen === 'list' || this.screen === 'room' || this.screen === 'menu' || this.screen === 'loading' || this.screen === 'error') {
+      if (
+        this.screen === 'list' ||
+        this.screen === 'confirm_hide' ||
+        this.screen === 'room' ||
+        this.screen === 'menu' ||
+        this.screen === 'loading' ||
+        this.screen === 'error'
+      ) {
         if (this.screen === 'loading' || this.screen === 'error') this.screen = 'list'
         this.scheduleRender()
       }
@@ -513,13 +547,15 @@ export class GlassesController {
     }
     if (sysType === OsEventTypeList.LONG_PRESS_EVENT || textType === OsEventTypeList.LONG_PRESS_EVENT) {
       // Tap-then-long-press starts (SDK 0.0.14+). Only the R1 ring triggers an action:
-      // in the room list it hides the room under the ▶ cursor (v0.3.6); inside a
-      // room (or its reply menu) it starts the voice reply recording.
+      // in the room list it opens the delete confirmation screen (v0.3.7); on the
+      // confirmation screen it is ignored; inside a room (or its reply menu) it
+      // starts the voice reply recording.
       if (sysSource === EventSourceType.TOUCH_EVENT_FROM_RING) {
         if (this.screen === 'list') {
-          await this.hideRoomAtCursor()
+          this.showConfirmHide()
           return
         }
+        if (this.screen === 'confirm_hide') return
         await this.startRecording('ring')
       }
       return
@@ -528,8 +564,8 @@ export class GlassesController {
       sysType === OsEventTypeList.LONG_PRESS_RELEASE_EVENT ||
       textType === OsEventTypeList.LONG_PRESS_RELEASE_EVENT
     ) {
-      // In the list nothing is recording, so a ring release is a no-op there.
-      if (sysSource === EventSourceType.TOUCH_EVENT_FROM_RING && this.screen !== 'list') {
+      // Only end the voice recording when one is actually in progress (never on the list/confirm screens).
+      if (sysSource === EventSourceType.TOUCH_EVENT_FROM_RING && this.recording) {
         await this.finishRecording()
       }
       return
@@ -539,11 +575,14 @@ export class GlassesController {
       await this.handleListSelect(index, event.listEvent.currentSelectItemName)
       return
     }
-    if (textType === OsEventTypeList.SCROLL_TOP_EVENT) {
+    // R1 ring swipes arrive through `sysEvent` (TOUCH_EVENT_FROM_RING); temple swipes
+    // on the capture container arrive through `textEvent`. Watch both so a ring
+    // swipe is never dropped (v0.3.7), and handle once when both are present.
+    if (sysType === OsEventTypeList.SCROLL_TOP_EVENT || textType === OsEventTypeList.SCROLL_TOP_EVENT) {
       this.handleScroll(-1) // SCROLL_TOP: cursor/page up (previous, newer page)
       return
     }
-    if (textType === OsEventTypeList.SCROLL_BOTTOM_EVENT) {
+    if (sysType === OsEventTypeList.SCROLL_BOTTOM_EVENT || textType === OsEventTypeList.SCROLL_BOTTOM_EVENT) {
       this.handleScroll(1) // SCROLL_BOTTOM: cursor/page down (next, older page)
       return
     }
@@ -574,6 +613,10 @@ export class GlassesController {
       case 'menu':
         this.screen = 'room'
         this.scheduleRender()
+        return
+      case 'confirm_hide':
+        // Double tap cancels the delete confirmation without hiding the room.
+        this.cancelConfirmHide()
         return
       case 'result':
         if (this.resultBackScreen === 'room' && this.getCurrentRoom()) {
@@ -621,6 +664,9 @@ export class GlassesController {
         await this.activateMenuItem(items[idx] ?? '')
         return
       }
+      case 'confirm_hide':
+        await this.resolveConfirmHide()
+        return
       case 'recording':
         if (this.recording?.via === 'tap') await this.finishRecording()
         return
@@ -696,12 +742,26 @@ export class GlassesController {
     if (this.screen === 'list') {
       const rooms = this.listRooms()
       if (rooms.length === 0) return
-      const next = Math.min(rooms.length - 1, Math.max(0, this.listIndex + delta))
-      if (next === this.listIndex) return
+      const current = this.clampListIndex(this.listIndex)
+      if ((delta < 0 && current === 0) || (delta > 0 && current === rooms.length - 1)) return
+      // Rapid same-direction swipes on the list accelerate: 1 → 2 → 3 rows (v0.3.7).
+      const step = this.advanceListScroll(delta)
+      const next = Math.min(rooms.length - 1, Math.max(0, current + delta * step))
       this.listIndex = next
       this.scheduleRender()
       return
     }
+    if (this.screen === 'confirm_hide') {
+      // Only two choices: 0 (아니요) ↔ 1 (네); always one step.
+      this.resetListScrollStreak()
+      const next = Math.min(1, Math.max(0, this.confirmHideIndex + delta))
+      if (next === this.confirmHideIndex) return
+      this.confirmHideIndex = next
+      this.scheduleRender()
+      return
+    }
+    // Other screens always move one step.
+    this.resetListScrollStreak()
     if (this.screen === 'menu') {
       const items = this.currentMenuItems()
       if (items.length === 0) return
@@ -724,6 +784,9 @@ export class GlassesController {
   private openRoom(room: Room): void {
     const idx = this.listRooms().findIndex((r) => r.id === room.id)
     if (idx >= 0) this.listIndex = idx
+    this.confirmHideRoomId = null
+    this.confirmHideIndex = 0
+    this.resetListScrollStreak()
     this.currentRoomId = room.id
     this.pages = buildConversationPages(this.unreadRoom(room))
     this.pageIndex = 0
@@ -912,20 +975,74 @@ export class GlassesController {
   }
 
   /**
-   * R1 ring long press on the list screen (v0.3.6): hide the room under the ▶
-   * cursor from the glasses list. The room comes back automatically once a new
-   * message raises its updatedAt above the saved hiddenUpdatedAt.
+   * R1 ring long press on the list screen (v0.3.7): instead of hiding the room
+   * right away, show a confirmation screen for the room under the ▶ cursor with
+   * '아니요' selected by default. Confirming hides it exactly as before (v0.3.6):
+   * the room comes back once a new message raises its updatedAt above the saved
+   * hiddenUpdatedAt.
    */
-  private async hideRoomAtCursor(): Promise<void> {
+  private showConfirmHide(): void {
     const rooms = this.listRooms()
     const idx = this.clampListIndex(this.listIndex)
     const room = rooms[idx]
     if (!room) return
-    this.hiddenRooms[room.id] = room.updatedAt ?? 0
-    this.listIndex = this.clampListIndex(this.listIndex)
+    this.confirmHideRoomId = room.id
+    this.confirmHideIndex = 0
+    this.screen = 'confirm_hide'
+    this.resetListScrollStreak()
     this.scheduleRender()
     this.emitStatus()
-    await saveHiddenRooms(this.store, this.hiddenRooms).catch(() => undefined)
+  }
+
+  private getConfirmHideRoom(): Room | null {
+    if (!this.confirmHideRoomId) return null
+    return this.rooms.find((r) => r.id === this.confirmHideRoomId) ?? null
+  }
+
+  private cancelConfirmHide(): void {
+    this.confirmHideRoomId = null
+    this.confirmHideIndex = 0
+    this.screen = 'list'
+    this.resetListScrollStreak()
+    this.scheduleRender()
+    this.emitStatus()
+  }
+
+  private async resolveConfirmHide(): Promise<void> {
+    const room = this.getConfirmHideRoom()
+    const confirmed = this.confirmHideIndex === 1
+    this.confirmHideRoomId = null
+    this.confirmHideIndex = 0
+    if (confirmed && room) this.hiddenRooms[room.id] = room.updatedAt ?? 0
+    this.listIndex = this.clampListIndex(this.listIndex)
+    this.screen = 'list'
+    this.resetListScrollStreak()
+    this.scheduleRender()
+    this.emitStatus()
+    if (confirmed && room) await saveHiddenRooms(this.store, this.hiddenRooms).catch(() => undefined)
+  }
+
+  /**
+   * Track same-direction rappid swipes on the list: the 1st (or one after a
+   * pause longer than 350 ms, or after a direction change) moves 1 row, the
+   * 2nd within 350 ms moves 2, the 3rd and later within 350 ms move 3.
+   */
+  private advanceListScroll(delta: number): number {
+    const now = Date.now()
+    if (this.listScrollDir === delta && now - this.listScrollLastAt <= LIST_SCROLL_ACCEL_WINDOW_MS) {
+      this.listScrollStreak += 1
+    } else {
+      this.listScrollDir = delta
+      this.listScrollStreak = 1
+    }
+    this.listScrollLastAt = now
+    return Math.min(LIST_SCROLL_MAX_STEP, this.listScrollStreak)
+  }
+
+  private resetListScrollStreak(): void {
+    this.listScrollDir = 0
+    this.listScrollLastAt = 0
+    this.listScrollStreak = 0
   }
 
   private clampListIndex(index: number): number {
@@ -946,6 +1063,9 @@ export class GlassesController {
       ? this.listRooms().findIndex((r) => r.id === this.currentRoomId)
       : -1
     this.listIndex = currentIdx >= 0 ? currentIdx : this.clampListIndex(this.listIndex)
+    this.confirmHideRoomId = null
+    this.confirmHideIndex = 0
+    this.resetListScrollStreak()
     this.screen = 'list'
     this.scheduleRender()
     this.emitStatus()
@@ -978,6 +1098,8 @@ export class GlassesController {
         }
         return this.buildListContent()
       }
+      case 'confirm_hide':
+        return this.buildConfirmHideContent()
       case 'room': {
         if (!room) return '대화방을 찾을 수 없습니다.\n두 번 탭: 목록'
         if (this.pages.length === 0) {
@@ -1034,6 +1156,24 @@ export class GlassesController {
       rows.push(prefix + truncateToWidth(formatRoomItem(room), WRAP_WIDTH - textWidthPx(prefix)))
     }
     return `${header}\n${ROOM_PAGE_SEPARATOR}\n${rows.join('\n')}`
+  }
+
+  /** Delete confirmation for the cursor room: room name + 아니요 / 네 (default 아니요). */
+  private buildConfirmHideContent(): string {
+    const target = this.getConfirmHideRoom()
+    if (!target) return '대화방을 찾을 수 없습니다.\n\n두 번 탭: 목록'
+    const name = replaceEmojis(sanitizeDisplayText(target.name ?? ''))
+    const idx = Math.min(1, Math.max(0, this.confirmHideIndex))
+    const rows = CONFIRM_HIDE_CHOICES.map((label, i) => `${i === idx ? '▶ ' : '  '}${label}`)
+    return [
+      CONFIRM_HIDE_HEADER,
+      ROOM_PAGE_SEPARATOR,
+      truncateToWidth(name, WRAP_WIDTH),
+      '',
+      ...rows,
+      '',
+      CONFIRM_HIDE_FOOTER,
+    ].join('\n')
   }
 
   /** Reply menu as a ▶ cursor list; every row fits one line so nothing scrolls. */
@@ -1120,12 +1260,18 @@ export class GlassesController {
     return next
   }
 
+  /**
+   * Render on the next microtask (no debounce timer): the G2 reacts to swipes
+   * and taps right away (v0.3.7). renderNow()/bridgeChain already coalesce
+   * bursts of input into one render of the latest state.
+   */
   private scheduleRender(): void {
-    if (this.renderTimer) return
-    this.renderTimer = setTimeout(() => {
-      this.renderTimer = null
+    if (this.renderScheduled) return
+    this.renderScheduled = true
+    queueMicrotask(() => {
+      this.renderScheduled = false
       void this.renderNow().catch((err) => console.error('[kakao] render error', err))
-    }, 60)
+    })
   }
 
   private async renderNow(): Promise<void> {

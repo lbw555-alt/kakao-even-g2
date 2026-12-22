@@ -27,6 +27,8 @@ function screenLabel(screen: string): string {
       return '설정 필요'
     case 'list':
       return '대화방 목록 표시 중'
+    case 'confirm_hide':
+      return '방 삭제 확인 중'
     case 'room':
       return '대화 보기 표시 중'
     case 'menu':
@@ -85,7 +87,7 @@ export class SettingsView {
     this.root.innerHTML = `
       <header class="app-header">
         <h1>G2 카카오톡 알림</h1>
-        <span class="badge">v0.3.6 · 알림 보기 + 답장</span>
+        <span class="badge">v0.3.7 · 알림 보기 + 답장</span>
       </header>
       ${
         this.preview
