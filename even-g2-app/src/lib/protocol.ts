@@ -8,6 +8,7 @@ export const STORAGE_KEYS = {
   cursor: 'kakaoCursor',
   stateVersion: 'kakaoStateVersion',
   epoch: 'kakaoEpoch',
+  hiddenRooms: 'kakaoHiddenRooms',
 } as const
 
 export const QUICK_REPLIES = ['네', '오케이', '지금 확인할게요', '나중에 연락할게요', '고마워요'] as const

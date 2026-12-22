@@ -101,3 +101,26 @@ export async function saveCursor(
 export async function saveEpoch(store: StorageBackend, epoch: string): Promise<void> {
   await store.set(STORAGE_KEYS.epoch, epoch)
 }
+
+/** Rooms hidden from the glasses list on demand: roomId -> the room's updatedAt when hidden. */
+export type HiddenRoomsMap = Record<string, number>
+
+export async function loadHiddenRooms(store: StorageBackend): Promise<HiddenRoomsMap> {
+  const raw = await store.get(STORAGE_KEYS.hiddenRooms)
+  if (!raw) return {}
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out: HiddenRoomsMap = {}
+    for (const [id, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === 'number' && Number.isFinite(value)) out[id] = value
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+export async function saveHiddenRooms(store: StorageBackend, hiddenRooms: HiddenRoomsMap): Promise<void> {
+  await store.set(STORAGE_KEYS.hiddenRooms, JSON.stringify(hiddenRooms))
+}

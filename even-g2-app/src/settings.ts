@@ -85,7 +85,7 @@ export class SettingsView {
     this.root.innerHTML = `
       <header class="app-header">
         <h1>G2 카카오톡 알림</h1>
-        <span class="badge">v0.3.5 · 알림 보기 + 답장</span>
+        <span class="badge">v0.3.6 · 알림 보기 + 답장</span>
       </header>
       ${
         this.preview

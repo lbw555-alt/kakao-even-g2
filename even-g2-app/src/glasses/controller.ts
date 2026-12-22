@@ -35,7 +35,15 @@ import {
   type Room,
   type Settings,
 } from '../lib/protocol'
-import { loadCursor, saveCursor, saveEpoch, type StorageBackend } from '../lib/storage'
+import {
+  loadCursor,
+  loadHiddenRooms,
+  saveCursor,
+  saveEpoch,
+  saveHiddenRooms,
+  type HiddenRoomsMap,
+  type StorageBackend,
+} from '../lib/storage'
 
 type Screen =
   | 'loading'
@@ -96,7 +104,7 @@ const MAIN_CONTAINER_NAME = 'main'
 // G2 fits 10 lines (568×280 px, 27 px/line): header + separator + rows.
 const LIST_ROWS = 7
 const MENU_ROWS = 7
-const MAX_LIST_ROOMS = 20
+const MAX_LIST_ROOMS = 30
 
 function concatBytes(chunks: Uint8Array[]): Uint8Array {
   const total = chunks.reduce((sum, c) => sum + c.length, 0)
@@ -185,6 +193,7 @@ export class GlassesController {
   private cursor = 0
   private stateVersion = 0
   private epoch: string | null = null
+  private hiddenRooms: HiddenRoomsMap = {}
   private bridgeOnline = false
   private lastPollAt: number | null = null
 
@@ -212,6 +221,7 @@ export class GlassesController {
     this.unsubscribeHub = this.bridge.onEvenHubEvent((event) => this.onEvenHubEvent(event))
     const saved = await loadCursor(this.store).catch(() => ({ cursor: 0, stateVersion: 0, epoch: '' }))
     this.cursor = saved.cursor
+    this.hiddenRooms = await loadHiddenRooms(this.store).catch(() => ({}))
     // Rooms live only in memory, so after a restart the list is empty even when
     // the saved stateVersion matches the server's. Always start at 0 so the first
     // poll returns the current state blob instead of leaving the screen on 'loading'.
@@ -248,9 +258,11 @@ export class GlassesController {
     this.cursor = 0
     this.stateVersion = 0
     this.epoch = null
+    this.hiddenRooms = {}
     this.lastError = null
     this.bridgeOnline = false
     await saveCursor(this.store, 0, 0, '').catch(() => undefined)
+    await saveHiddenRooms(this.store, {}).catch(() => undefined)
 
     if (!isSettingsComplete(next)) {
       this.screen = 'setup'
@@ -500,15 +512,26 @@ export class GlassesController {
       return
     }
     if (sysType === OsEventTypeList.LONG_PRESS_EVENT || textType === OsEventTypeList.LONG_PRESS_EVENT) {
-      // Tap-then-long-press starts (SDK 0.0.14+). Only the R1 ring triggers voice reply.
-      if (sysSource === EventSourceType.TOUCH_EVENT_FROM_RING) await this.startRecording('ring')
+      // Tap-then-long-press starts (SDK 0.0.14+). Only the R1 ring triggers an action:
+      // in the room list it hides the room under the ▶ cursor (v0.3.6); inside a
+      // room (or its reply menu) it starts the voice reply recording.
+      if (sysSource === EventSourceType.TOUCH_EVENT_FROM_RING) {
+        if (this.screen === 'list') {
+          await this.hideRoomAtCursor()
+          return
+        }
+        await this.startRecording('ring')
+      }
       return
     }
     if (
       sysType === OsEventTypeList.LONG_PRESS_RELEASE_EVENT ||
       textType === OsEventTypeList.LONG_PRESS_RELEASE_EVENT
     ) {
-      if (sysSource === EventSourceType.TOUCH_EVENT_FROM_RING) await this.finishRecording()
+      // In the list nothing is recording, so a ring release is a no-op there.
+      if (sysSource === EventSourceType.TOUCH_EVENT_FROM_RING && this.screen !== 'list') {
+        await this.finishRecording()
+      }
       return
     }
     if (event.listEvent) {
@@ -860,13 +883,49 @@ export class GlassesController {
     return room
   }
 
-  private visibleRooms(): Room[] {
-    return this.rooms
+  /**
+   * Drop hidden-map entries whose room has received newer messages since it
+   * was hidden (updatedAt > hiddenUpdatedAt), so the room shows up again.
+   */
+  private pruneStaleHiddenRooms(): boolean {
+    let changed = false
+    for (const room of this.rooms) {
+      const hiddenAt = this.hiddenRooms[room.id]
+      if (hiddenAt !== undefined && (room.updatedAt ?? 0) > hiddenAt) {
+        delete this.hiddenRooms[room.id]
+        changed = true
+      }
+    }
+    return changed
   }
 
-  /** Rooms shown in the cursor list (same 20-room cap as before v0.3.3). */
+  private visibleRooms(): Room[] {
+    if (this.pruneStaleHiddenRooms()) {
+      void saveHiddenRooms(this.store, this.hiddenRooms).catch(() => undefined)
+    }
+    return this.rooms.filter((room) => this.hiddenRooms[room.id] === undefined)
+  }
+
+  /** Rooms shown in the cursor list (up to 30 rooms since v0.3.6). */
   private listRooms(): Room[] {
     return this.visibleRooms().slice(0, MAX_LIST_ROOMS)
+  }
+
+  /**
+   * R1 ring long press on the list screen (v0.3.6): hide the room under the ▶
+   * cursor from the glasses list. The room comes back automatically once a new
+   * message raises its updatedAt above the saved hiddenUpdatedAt.
+   */
+  private async hideRoomAtCursor(): Promise<void> {
+    const rooms = this.listRooms()
+    const idx = this.clampListIndex(this.listIndex)
+    const room = rooms[idx]
+    if (!room) return
+    this.hiddenRooms[room.id] = room.updatedAt ?? 0
+    this.listIndex = this.clampListIndex(this.listIndex)
+    this.scheduleRender()
+    this.emitStatus()
+    await saveHiddenRooms(this.store, this.hiddenRooms).catch(() => undefined)
   }
 
   private clampListIndex(index: number): number {

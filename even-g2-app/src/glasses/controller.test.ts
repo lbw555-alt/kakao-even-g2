@@ -93,6 +93,11 @@ const SCROLL_TOP = { textEvent: { eventType: 1 } }
 const SCROLL_BOTTOM = { textEvent: { eventType: 2 } }
 /** One temple tap: protobuf omits CLICK_EVENT(0), so eventType is undefined. */
 const TAP = { sysEvent: {} }
+/** R1 ring long press start (LONG_PRESS_EVENT=9) / release (10) with eventSource TOUCH_EVENT_FROM_RING=2. */
+const RING_LONG_PRESS = { sysEvent: { eventType: 9, eventSource: 2 } }
+const RING_LONG_PRESS_RELEASE = { sysEvent: { eventType: 10, eventSource: 2 } }
+/** Right temple long press (TOUCH_EVENT_FROM_GLASSES_R=1) — not the ring. */
+const TEMPLE_LONG_PRESS = { sysEvent: { eventType: 9, eventSource: 1 } }
 
 function makeMemoryStore(): StorageBackend & { data: Record<string, string> } {
   const data: Record<string, string> = {}
@@ -771,6 +776,199 @@ describe('GlassesController end-to-end with the real relay server', () => {
     bridge.emit({ textEvent: { eventType: OsEventTypeList.DOUBLE_CLICK_EVENT } })
     await waitFor(() => bridge.shutdownCalls.length === 1, 2000, 'shutdown by textEvent double tap')
     expect(bridge.shutdownCalls[0]).toBe(1)
+  })
+
+  it('hides the room under the ▶ cursor on an R1 ring long press, persists it and restores it when a newer message arrives', async () => {
+    const server = await startRelay()
+    cleanups.push(() => server.close())
+
+    const t0 = new Date(2026, 11, 23, 8, 0).getTime()
+    const roomA = {
+      id: '모임방',
+      name: '모임방',
+      memberCount: 15,
+      unread: 2,
+      updatedAt: t0 + 120_000,
+      canReply: true,
+      messages: [{ sender: '민수', text: '모임방 메시지', time: t0 + 120_000 }],
+    }
+    const roomB = {
+      id: '가족방',
+      name: '가족방',
+      memberCount: 4,
+      unread: 1,
+      updatedAt: t0 + 60_000,
+      canReply: true,
+      messages: [{ sender: '송민경', text: '가족방 메시지', time: t0 + 60_000 }],
+    }
+    const roomC = {
+      id: '동호회',
+      name: '동호회',
+      memberCount: 8,
+      unread: 1,
+      updatedAt: t0 + 30_000,
+      canReply: true,
+      messages: [{ sender: '철수', text: '동호회 메시지', time: t0 + 30_000 }],
+    }
+    const postState = async (rooms: unknown[], updatedAt = t0 + 200_000) => {
+      const blob = await encryptText(JSON.stringify({ v: 1, updatedAt, rooms }), CONTENT_PASS)
+      const posted = await api(server.base, 'POST', '/kakao/state', { blob })
+      expect(posted.status).toBe(200)
+    }
+    await postState([roomA, roomB, roomC])
+
+    const bridge = new FakeBridge()
+    const store = makeMemoryStore()
+    const settings: Settings = { serverUrl: server.base, accessKey: ACCESS_KEY, contentPass: CONTENT_PASS }
+    const controller = new GlassesController({
+      bridge: bridge as unknown as EvenAppBridge,
+      store,
+      settings,
+    })
+    cleanups.push(() => controller.stop())
+    await controller.start()
+    await waitFor(() => bridge.content.includes('▶ 모임방'), 4000, 'room list')
+    expect(bridge.lines[0]).toBe('대화방 1/3 · 위아래: 이동 · 탭: 열기')
+    expect(bridge.lines[2]).toContain('▶ 모임방')
+    expect(bridge.lines[3]).toContain('가족방')
+    expect(bridge.lines[4]).toContain('동호회')
+
+    // R1 ring long press on the list hides the room under the ▶ cursor immediately.
+    bridge.emit(RING_LONG_PRESS)
+    await waitFor(() => !bridge.content.includes('모임방'), 2000, 'room hidden from list')
+    expect(controller.getStatus().screen).toBe('list')
+    expect(controller.getStatus().roomsCount).toBe(2)
+    expect(controller.getStatus().recording).toBe(false)
+    expect(bridge.lines[0]).toBe('대화방 1/2 · 위아래: 이동 · 탭: 열기')
+    expect(bridge.lines[2]).toContain('▶ 가족방')
+    expect(bridge.lines[3]).toContain('동호회')
+    expect(bridge.audioControlCalls).toHaveLength(0)
+    // The hidden map (roomId -> hiddenUpdatedAt) is persisted right away.
+    expect(JSON.parse(store.data.kakaoHiddenRooms)).toEqual({ 모임방: t0 + 120_000 })
+
+    // Releasing the ring in the list (nothing was recording) is a no-op.
+    bridge.emit(RING_LONG_PRESS_RELEASE)
+    await new Promise((r) => setTimeout(r, 80))
+    expect(controller.getStatus().screen).toBe('list')
+    expect(bridge.content).not.toContain('모임방')
+    expect(bridge.audioControlCalls).toHaveLength(0)
+
+    // A long press from the temple (not the ring) is ignored on the list.
+    bridge.emit(TEMPLE_LONG_PRESS)
+    await new Promise((r) => setTimeout(r, 80))
+    expect(controller.getStatus().screen).toBe('list')
+    expect(bridge.content).toContain('▶ 가족방')
+    expect(controller.getStatus().roomsCount).toBe(2)
+    expect(bridge.audioControlCalls).toHaveLength(0)
+    expect(JSON.parse(store.data.kakaoHiddenRooms)).toEqual({ 모임방: t0 + 120_000 })
+
+    // Move the cursor to 동호회 and ring long-press: that cursor room is hidden and the cursor is clamped.
+    bridge.emit(SCROLL_BOTTOM)
+    await waitFor(() => bridge.content.includes('▶ 동호회'), 2000, 'cursor on 동호회')
+    bridge.emit(RING_LONG_PRESS)
+    await waitFor(() => !bridge.content.includes('동호회'), 2000, '동호회 hidden')
+    expect(controller.getStatus().roomsCount).toBe(1)
+    expect(bridge.lines[0]).toBe('대화방 1/1 · 위아래: 이동 · 탭: 열기')
+    expect(bridge.lines[2]).toContain('▶ 가족방')
+    expect(JSON.parse(store.data.kakaoHiddenRooms)).toEqual({
+      모임방: t0 + 120_000,
+      동호회: t0 + 30_000,
+    })
+
+    // After a restart the hidden rooms are still gone (loaded from storage).
+    controller.stop()
+    const bridge2 = new FakeBridge()
+    const controller2 = new GlassesController({
+      bridge: bridge2 as unknown as EvenAppBridge,
+      store,
+      settings,
+    })
+    cleanups.push(() => controller2.stop())
+    await controller2.start()
+    await waitFor(() => bridge2.content.includes('가족방'), 4000, 'list after restart')
+    expect(bridge2.content).not.toContain('모임방')
+    expect(bridge2.content).not.toContain('동호회')
+    expect(bridge2.lines[0]).toBe('대화방 1/1 · 위아래: 이동 · 탭: 열기')
+
+    // A new message in 모임방 raises updatedAt above hiddenUpdatedAt → hidden entry is removed and the room returns.
+    const roomAUpdated = {
+      ...roomA,
+      unread: 1,
+      updatedAt: t0 + 300_000,
+      messages: [...roomA.messages, { sender: '민수', text: '새 메시지', time: t0 + 300_000 }],
+    }
+    await postState([roomAUpdated, roomB, roomC], t0 + 300_000)
+    await waitFor(() => bridge2.content.includes('모임방'), 4000, 'room back after new message')
+    expect(controller2.getStatus().roomsCount).toBe(2)
+    expect(bridge2.lines[2]).toContain('▶ 모임방')
+    await waitFor(
+      () => JSON.parse(store.data.kakaoHiddenRooms).모임방 === undefined,
+      2000,
+      'hidden entry pruned for 모임방',
+    )
+    expect(JSON.parse(store.data.kakaoHiddenRooms)).toEqual({ 동호회: t0 + 30_000 })
+    expect(bridge2.content).not.toContain('동호회')
+
+    // A new message in 동호회 also restores it; the hidden map is now empty.
+    const roomCUpdated = {
+      ...roomC,
+      updatedAt: t0 + 360_000,
+      messages: [...roomC.messages, { sender: '철수', text: '동호회 새 메시지', time: t0 + 360_000 }],
+    }
+    await postState([roomAUpdated, roomB, roomCUpdated], t0 + 360_000)
+    await waitFor(() => bridge2.content.includes('동호회'), 4000, '동호회 back after new message')
+    expect(controller2.getStatus().roomsCount).toBe(3)
+    await waitFor(() => store.data.kakaoHiddenRooms === '{}', 2000, 'hidden map empty')
+
+    // applySettings resets the hidden map in memory and in storage.
+    bridge2.emit(RING_LONG_PRESS)
+    await waitFor(() => !bridge2.content.includes('동호회'), 2000, 'hide again before applySettings')
+    expect(Object.keys(JSON.parse(store.data.kakaoHiddenRooms))).toContain('동호회')
+    await controller2.applySettings(settings)
+    await waitFor(() => bridge2.content.includes('동호회'), 4000, 'hidden map reset on applySettings')
+    expect(controller2.getStatus().roomsCount).toBe(3)
+    expect(store.data.kakaoHiddenRooms).toBe('{}')
+  })
+
+  it('shows up to 30 rooms in the list (expanded from 20)', async () => {
+    const server = await startRelay()
+    cleanups.push(() => server.close())
+
+    const t0 = new Date(2026, 11, 23, 8, 0).getTime()
+    const rooms = Array.from({ length: 35 }, (_, i) => ({
+      id: `방${i + 1}`,
+      name: `방${i + 1}`,
+      memberCount: 3,
+      unread: 1,
+      updatedAt: t0 - i * 60_000,
+      canReply: true,
+      messages: [{ sender: '민수', text: `${i + 1}번 방 메시지`, time: t0 - i * 60_000 }],
+    }))
+    const blob = await encryptText(JSON.stringify({ v: 1, updatedAt: t0, rooms }), CONTENT_PASS)
+    expect((await api(server.base, 'POST', '/kakao/state', { blob })).status).toBe(200)
+
+    const bridge = new FakeBridge()
+    const store = makeMemoryStore()
+    const controller = new GlassesController({
+      bridge: bridge as unknown as EvenAppBridge,
+      store,
+      settings: { serverUrl: server.base, accessKey: ACCESS_KEY, contentPass: CONTENT_PASS },
+    })
+    cleanups.push(() => controller.stop())
+    await controller.start()
+    await waitFor(() => bridge.content.includes('방1'), 4000, 'room list')
+    // Only 30 rooms are listed even though 35 arrived from the relay.
+    expect(controller.getStatus().roomsCount).toBe(35)
+    expect(bridge.lines[0]).toBe('대화방 1/30 · 위아래: 이동 · 탭: 열기')
+
+    // Walk the cursor to the 30th room: the 31st+ rooms stay outside the list.
+    for (let i = 0; i < 29; i += 1) bridge.emit(SCROLL_BOTTOM)
+    await waitFor(() => bridge.content.includes('▶ 방30'), 4000, 'cursor on 방30')
+    expect(bridge.lines[0]).toBe('대화방 30/30 · 위아래: 이동 · 탭: 열기')
+    bridge.emit(SCROLL_BOTTOM)
+    await new Promise((r) => setTimeout(r, 80))
+    expect(bridge.content).toContain('▶ 방30')
+    expect(bridge.content).not.toContain('방31')
   })
 
   it('shows the setup message when settings are incomplete', async () => {
